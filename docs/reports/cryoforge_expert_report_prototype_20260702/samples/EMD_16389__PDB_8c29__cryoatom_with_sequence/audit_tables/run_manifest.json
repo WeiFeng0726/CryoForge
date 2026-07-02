@@ -1,0 +1,8 @@
+{
+  "sample_mode_id": "EMD_16389__PDB_8c29__cryoatom_with_sequence",
+  "generated_at": "2026-07-02T21:08:59",
+  "report_mode": "expert_review_with_posthoc_benchmark_panel",
+  "runtime_gold_usage": "forbidden",
+  "post_hoc_gold_display": "enabled_for_this_prototype_only",
+  "source_summary": "D:\\Project\\cw\\hrm\\cryoatom_scope_subtraction_v2c_smoke34_20260629\\case_02_EMD_16389__PDB_8c29\\before_after_and_summary.tsv"
+}

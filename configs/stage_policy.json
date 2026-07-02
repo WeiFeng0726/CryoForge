@@ -1,0 +1,117 @@
+{
+  "policy_version": "staged_repair_policy_v4_7_stage0_router_20260607",
+  "stage0_formal_pass_routes": [
+    "STAGE0_PASS_TO_STAGE1_CONNECTIVITY_OR_GAP",
+    "STAGE0_PASS_TO_STAGE1_UPSTREAM_REPAIR",
+    "STAGE0_PASS_TO_STAGE2_BACKBONE_FRAGMENT_REPAIR",
+    "STAGE0_PASS_TO_STAGE3_LOCAL_DETAIL_REPAIR"
+  ],
+  "stage0_excluded_routes": [
+    "STAGE0_INPUT_OR_QC_INCOMPLETE",
+    "STAGE0_INPUT_INVALID",
+    "STAGE0_GLOBAL_RECOVERY_OR_REBUILD_REQUIRED",
+    "STAGE0_REBUILD_OR_GLOBAL_RECOVERY_REQUIRED",
+    "STAGE0_DATA_LIMITED_NOT_ACTIONABLE",
+    "STAGE0_NO_RELEASED_REGION_DETECTED",
+    "STAGE0_NO_ACTION_NEEDED_LIKELY_GOOD",
+    "STAGE0_SELECTOR_AUDIT_NEEDED"
+  ],
+  "stages": {
+    "0": {
+      "name": "input_global_sanity",
+      "label": "Stage 0 input/global sanity",
+      "role": "sample-mode triage; no benchmark gold; decide repair route"
+    },
+    "1": {
+      "name": "upstream_interpretation_connectivity_recovery",
+      "label": "Stage 1 upstream interpretation and connectivity recovery",
+      "role": "repair or route connectivity, false-link, register, chain/copy, missing-fragment, split-first, and stitch-first blockers"
+    },
+    "2": {
+      "name": "backbone_or_fragment_repair",
+      "label": "Stage 2 backbone/local-pose/fragment repair",
+      "role": "repair short local backbone/torsion/pose defects only after upstream blockers are absent, accepted, or masked; Stage2 must run a pre-repair diagnosis gate before executing local repair actions"
+    },
+    "3": {
+      "name": "sidechain_and_local_detail_cleanup",
+      "label": "Stage 3 sidechain/clash/detail cleanup",
+      "role": "repair or complete sidechains only after backbone/register/connectivity are plausible; map-supported sidechains can be high-confidence, while weak-density sidechain completion is geometry-first and explicitly low-confidence"
+    },
+    "4": {
+      "name": "data_limited_uncertain_management",
+      "label": "Stage 4 data-limited/uncertain management",
+      "role": "early-exit or late-stage management for weak density, non-unique density path, unsupported atoms, trim/polyAla/keep/review"
+    },
+    "5": {
+      "name": "final_polish_and_validation",
+      "label": "Stage 5 final polish and validation",
+      "role": "final model polish, global/local validation, report and evidence package"
+    }
+  },
+  "stage2_pre_repair_diagnosis": {
+    "policy": "stage2_diagnostic_compact_v1_20260629",
+    "routes": {
+      "RUN_STAGE2": "only route that produces executable Stage2 repair actions",
+      "STABLE_ACCEPT_NO_STAGE2": "region is already acceptable; do not repair just to chase tiny score changes",
+      "RETURN_STAGE1_OR_WINDOW_EXPAND": "single-residue or under-contextualized backbone calls need window expansion, Stage1 recheck, or Stage3 detail handling",
+      "LOCAL_QC_REQUIRED_BEFORE_STAGE2": "local map/Q-score/FSC-Q evidence is missing; refresh local QC before auto repair",
+      "STAGE4_OR_EXPERT_REVIEW": "data-limited or unsafe for forced Stage2 repair",
+      "PREFLIGHT_INVALID": "chain/residue span or target context is invalid"
+    },
+    "geometry_only_low_confidence_route": {
+      "allowed": true,
+      "requirements": [
+        "region_length between 2 and 8 residues",
+        "geometry-driven Stage2 subtype",
+        "high predicted positive probability",
+        "low predicted action risk",
+        "explicit low-confidence label when map/Q/FSC evidence is missing"
+      ]
+    }
+  },
+  "level1_default_stage": {
+    "BROKEN_BACKBONE_CONNECTIVITY": 1,
+    "MISSING_OR_UNBUILT_FRAGMENT": 1,
+    "REGISTER_OR_CHAIN_CORRESPONDENCE": 1,
+    "MAP_FIT_ANOMALY": 1,
+    "GLOBAL_FIT_GOOD_LOCAL_CONNECTIVITY_DEFECT": 1,
+    "GLOBAL_FIT_GOOD_LOCAL_FRAGMENTATION": 1,
+    "EXTRA_OVERBUILT_FRAGMENT_OR_DOMAIN": 1,
+    "ORIENTATION_OR_TOPOLOGY_INVERSION": 1,
+    "MIXED_OR_REGION_TOO_COARSE": 1,
+    "BACKBONE_LOCAL_MISFIT": 2,
+    "SIDECHAIN_OR_LOCAL_CLASH": 3,
+    "UNSUPPORTED_OR_DATA_LIMITED_REGION": 4,
+    "WEAK_DENSITY_OR_UNSUPPORTED_FRAGMENT": 4,
+    "GLOBAL_OR_INPUT_FAILURE": 0,
+    "GOOD_OR_NO_ACTIONABLE_REGION": 0
+  },
+  "level2_default_stage": {
+    "false_peptide_connectivity_like": 1,
+    "false_link_excess_like": 1,
+    "fragmented_local_segment_like": 1,
+    "fragment_gap_like": 1,
+    "short_gap_missing_fragment_like": 1,
+    "missing_fragment_like": 1,
+    "missing_fragment_or_unbuilt_density_like": 1,
+    "register_shift_like": 1,
+    "chain_correspondence_like": 1,
+    "map_fit_anomaly_like": 1,
+    "local_chain_or_copy_mapfit_anomaly_like": 1,
+    "extra_overbuilt_fragment_or_domain_like": 1,
+    "orientation_topology_inversion_like": 1,
+    "mixed_split_first": 1,
+    "peptide_flip_like": 2,
+    "short_torsion_window_like": 2,
+    "local_pose_rsr_like": 2,
+    "delete_rebuild_fragment_like": 2,
+    "sidechain_rotamer_like": 3,
+    "sidechain_clash_pose_like": 3,
+    "gap_insert_sidechain_rotamer_cleanup": 3,
+    "weak_density_non_actionable": 4,
+    "weak_map_reference_probe_like": 4,
+    "fragmented_density_non_actionable_like": 4,
+    "unsupported_terminal_trim_like": 4,
+    "overbuilt_unsupported_segment": 4
+  }
+}

@@ -1,0 +1,129 @@
+﻿\section*{Supplementary Methods 2. Residue-level evidence, candidate-region construction and repairability labels}
+
+\subsection*{Purpose and scope}
+
+This Supplementary Method describes how CryoForge converts residue-level QC evidence into candidate repair regions, stage-specific defect labels and repairability categories. It corresponds to the main-text description of residue-level evidence, region construction and graph-based candidate-region representation.
+
+The region detector was designed to identify local model defects without assuming that every low-quality region should be forcibly repaired. Candidate-region detection and repairability assessment were therefore separated. A region could be detected as suspicious but still labeled data-limited, ambiguous or manual-review-needed if the map, half maps, geometry or prior/reference evidence did not support safe automatic repair.
+
+\subsection*{Residue-level evidence table}
+
+The residue-level evidence table stored per-residue structural and map-derived signals. Core fields included:
+
+\begin{itemize}
+    \item residue identity, chain identifier, residue number and sequence ordinal;
+    \item local density-fit or map-support summaries;
+    \item Q-score and Q-score availability/reliability flags;
+    \item FSC-Q or half-map consistency summaries and availability/reliability flags;
+    \item local resolution or density-support class when available;
+    \item backbone geometry indicators, including Ramachandran and peptide-plane flags;
+    \item side-chain indicators, including rotamer, clash and side-chain completeness flags;
+    \item chain-connectivity indicators, including C--N/C$\alpha$ distance anomalies, chain breaks, false-link candidates and fragment boundaries;
+    \item local neighborhood context, including nearby suspicious residues, unresolved masks, neighboring accepted edits and proximity to previous rollback regions;
+    \item prior/reference compatibility when a permitted prior was locally map-compatible;
+    \item post hoc deposited-reference overlap fields for benchmark audit only.
+\end{itemize}
+
+Deposited-reference fields were not used by the runtime detector or repair controller. They were retained for audit, label analysis and benchmark reporting.
+
+\subsection*{Suspicious-residue seeding}
+
+Candidate regions were seeded from residues with one or more repair-relevant signals. These signals included low local density support, low Q-score, low FSC-Q or unavailable half-map reliability, geometry outliers, peptide-plane anomalies, clashes, rotamer outliers, side-chain incompleteness, suspected chain break, false peptide link, fragment gap, local pose mismatch or abnormal neighborhood context.
+
+Low map support alone did not automatically imply a repairable defect. If low Q-score or weak density appeared together with acceptable geometry, poor half-map support and no unique interpretable density path, the residue was preferentially marked as data-limited rather than as a forced repair target.
+
+\subsection*{Candidate-region construction}
+
+Suspicious residues were merged into candidate regions within the same chain using sequence adjacency. Adjacent suspicious residues were merged directly, and short one-residue interruptions could be bridged when the flanking residues shared the same dominant evidence pattern or when the interruption fell inside a continuous gap/connectivity event. Regions were not merged across chains unless the event was explicitly classified as a chain/copy correspondence or global scope issue.
+
+After initial merging, each candidate region was assigned a provisional boundary, region length, dominant evidence source, secondary evidence tags and stage hypothesis. The region was then passed through edge cleanup and boundary expansion rules.
+
+\subsection*{Boundary refinement}
+
+Boundary refinement used three operations.
+
+\paragraph{Clean-edge trimming.}
+Terminal residues were removed from a candidate region when they did not carry a suspicious signal, were outside the local density/geometry event and were not needed as anchors for a gap or local-pose repair.
+
+\paragraph{Suspicious-neighbor expansion.}
+Boundaries were expanded to include nearby residues that provided anchor context, peptide continuity, local geometry context or side-chain packing context. For Stage1 gap/connectivity events, anchors on both sides of a gap were included in the local window when available. For Stage2/Stage3 events, nearby residues were included only when needed to evaluate local geometry, torsion, rotamer or clash context.
+
+\paragraph{GNN boundary refinement.}
+For learning-guided analyses, residue graphs were used to refine candidate boundaries and to predict whether a candidate region should be retained, split, masked or released to a stage-specific action panel. The GNN refinement layer operated on deployable evidence and did not use deposited-reference labels at runtime.
+
+\subsection*{Defect taxonomy}
+
+Candidate regions were assigned a first-tier expert-readable defect class and a second-tier machine-action subtype.
+
+The first-tier classes included:
+
+\begin{itemize}
+    \item backbone-tracing-like defects;
+    \item register-assignment-like defects;
+    \item side-chain-packing-like defects;
+    \item weak-density or data-limited defects;
+    \item missing/unbuilt-fragment or gap/connectivity defects;
+    \item overbuilt-like or scope-expanded segments;
+    \item mixed or ambiguous local defects.
+\end{itemize}
+
+The second-tier subtypes were used for stage routing and action selection. They included false-link/connectivity defect, high-confidence local gap, low-confidence/data-limited gap, overlong gap, short torsion window, local pose mismatch, peptide flip-like region, side-chain rotamer defect, side-chain completion defect, local clash, overbuilt-like segment, scope-expanded segment, register/correspondence ambiguity and weak-density non-actionable region.
+
+\subsection*{Repairability labels}
+
+Each candidate region was assigned a repairability label:
+
+\begin{itemize}
+    \item \code{repairable}: the region had an interpretable target, legal action options and sufficient map, geometry, anchor or permitted prior support;
+    \item \code{ambiguous}: the region had suspicious evidence but uncertain stage, uncertain boundary or conflicting map/geometry/prior evidence;
+    \item \code{data\_limited}: the region had weak or discontinuous density, poor half-map support, no unique density path or likely flexible/disordered character;
+    \item \code{manual\_review\_needed}: the region required expert inspection because of scope mismatch, register ambiguity, global/domain placement risk, overlong gap, backend limitation or repeated rollback.
+\end{itemize}
+
+Repairability labels were used before action execution. A detected region could therefore be excluded from repair, routed to Stage4, masked from downstream stages or retained as a low-confidence repair target.
+
+\subsection*{Stage1 and CryoAtom phenotype labels}
+
+Stage1 and external-initialization analyses used additional phenotype labels:
+
+\begin{itemize}
+    \item \code{high\_confidence\_local\_gap}: short/medium internal gap with stable anchors and sufficient map/half-map support;
+    \item \code{low\_confidence\_data\_limited\_gap}: gap where geometry/connectivity can be improved but map support is weak or partial;
+    \item \code{overlong\_gap}: gap outside the mature automatic gap-filling scope;
+    \item \code{weak\_density}: suspicious region dominated by weak or discontinuous density;
+    \item \code{reference\_guided\_low\_confidence\_repair}: repairable only with a permitted prior that is locally compatible with the map;
+    \item \code{partial\_connectivity}: connectivity improved but the region remains low-confidence or not fully stage-resolved;
+    \item \code{overbuilt\_like\_segment}: modeled residues or fragments with weak local map support or poor compatibility with the supported structural scope;
+    \item \code{scope\_expanded}: external initial model contains additional modeled segments outside the supported local scope.
+\end{itemize}
+
+For mature Stage1 gap filling, the default action scope was short gaps of 1--3 missing residues and medium gaps of 4--9 missing residues, with an implementation-level mature upper bound of no more than 9 missing residues and no more than a 12-residue local repair window. Longer gaps were not treated as default mature automatic repairs and were routed to Stage4, global review or expert-guided rebuilding.
+
+\subsection*{Label hierarchy}
+
+When multiple labels applied to the same region, the hierarchy prioritized safety and stage ordering:
+
+\begin{enumerate}
+    \item invalid input, coordinate-frame risk or global/domain placement risk;
+    \item unresolved Stage1 connectivity, false-link, gap or register ambiguity;
+    \item data-limited or no-unique-density-path evidence;
+    \item overlong gap or backend-unavailable repair target;
+    \item Stage2 backbone/local-pose defect;
+    \item Stage3 side-chain/local-detail defect;
+    \item stable/no-action-needed region.
+\end{enumerate}
+
+This hierarchy prevented downstream local actions from being applied inside unresolved upstream masks. Independent regions outside unresolved masks could still proceed to later stages.
+
+\subsection*{Thresholds and policy versions}
+
+Thresholds for Q-score, FSC-Q, local map support, C$\alpha$ break detection, peptide-link distance, density-support percentage, region merging and stage release were stored with the QC-policy version and action-registry version used for each run. The manuscript reports results from frozen source tables, and the corresponding source-data files retain the policy version used to produce each row.
+
+Where thresholds were resolution-dependent or backend-dependent, the table records the evaluated class rather than only the raw threshold. For example, a weak-density region can be labeled data-limited because of low half-map support, discontinuous density, no unique density path or failure to meet the stage-specific repairability gate. This preserves the reason for routing while avoiding over-interpretation of a single metric cutoff.
+
+\subsection*{Post hoc audit labels}
+
+Post hoc deposited-reference labels were used to evaluate whether detected regions overlapped deposited-model discrepancies, whether boundaries were too coarse or too narrow, and whether CryoAtom or other external initial models had overbuilt-like or scope-expanded regions. These labels were not used by the runtime repair controller, legal-action mask, GNN/RL inference or LLM supervision.
+
+Together, these residue-level and region-level tables provided the input representation for stage routing, action selection, replay-buffer construction and manuscript source-data reporting.
+

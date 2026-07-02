@@ -1,0 +1,19 @@
+priority	stage	region	issue	agent_decision	expert_action
+medium	Stage1	scope-level fragments	ambiguous scope-expanded fragments	accepted core but kept review notes	Review scope_review=15, quarantine=6, auto_delete=42.
+medium	Stage2	0:14-18	backbone_tracing_like	deferred until local QC support is sufficient	Check local map/geometry evidence; do not treat as failed repair.
+medium	Stage2	0:21-22	backbone_tracing_like	deferred until local QC support is sufficient	Check local map/geometry evidence; do not treat as failed repair.
+medium	Stage2	0:34-36	backbone_tracing_like	deferred until local QC support is sufficient	Check local map/geometry evidence; do not treat as failed repair.
+medium	Stage2	0:54-64	backbone_tracing_like	deferred until local QC support is sufficient	Check local map/geometry evidence; do not treat as failed repair.
+medium	Stage2	7:10-15	backbone_tracing_like	deferred until local QC support is sufficient	Check local map/geometry evidence; do not treat as failed repair.
+medium	Stage2	AB:1-10	backbone_tracing_like	deferred until local QC support is sufficient	Check local map/geometry evidence; do not treat as failed repair.
+medium	Stage2	AE:1-6	backbone_tracing_like	deferred until local QC support is sufficient	Check local map/geometry evidence; do not treat as failed repair.
+medium	Stage2	AF:1-11	backbone_tracing_like	deferred until local QC support is sufficient	Check local map/geometry evidence; do not treat as failed repair.
+medium	Stage2	AM:1-10	backbone_tracing_like	deferred until local QC support is sufficient	Check local map/geometry evidence; do not treat as failed repair.
+medium	Stage2	AQ:1-5	backbone_tracing_like	deferred until local QC support is sufficient	Check local map/geometry evidence; do not treat as failed repair.
+medium	Stage2	AR:1-9	backbone_tracing_like	deferred until local QC support is sufficient	Check local map/geometry evidence; do not treat as failed repair.
+medium	Stage2	AT:1-4	backbone_tracing_like	deferred until local QC support is sufficient	Check local map/geometry evidence; do not treat as failed repair.
+medium	Stage2	AU:1-10	backbone_tracing_like	deferred until local QC support is sufficient	Check local map/geometry evidence; do not treat as failed repair.
+medium	Stage2	AV:1-3	backbone_tracing_like	deferred until local QC support is sufficient	Check local map/geometry evidence; do not treat as failed repair.
+medium	Stage2	AW:1-3	backbone_tracing_like	deferred until local QC support is sufficient	Check local map/geometry evidence; do not treat as failed repair.
+medium	Stage2	AX:1-3	backbone_tracing_like	deferred until local QC support is sufficient	Check local map/geometry evidence; do not treat as failed repair.
+medium	Stage2	AY:1-3	backbone_tracing_like	deferred until local QC support is sufficient	Check local map/geometry evidence; do not treat as failed repair.

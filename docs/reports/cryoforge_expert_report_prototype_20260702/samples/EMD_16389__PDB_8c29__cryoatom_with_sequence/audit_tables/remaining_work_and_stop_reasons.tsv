@@ -1,0 +1,3 @@
+category	count	example	expert_next_step
+needs local QC before action	42	Stage2 0:14-18	Check local map/half-map/geometry evidence before spending repair time.
+needs Stage1 reroute / wider window	10	Stage2 N:39-39	Inspect boundary; retry as gap/connectivity or larger-window repair rather than local polish.

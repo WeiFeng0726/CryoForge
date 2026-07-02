@@ -1,0 +1,6 @@
+stage	status	region_rows	action_rows	accepted_or_improved	low_confidence_or_partial	deferred_or_needs_qc	rollback_or_rejected	expert_meaning
+Stage0	PASS_TO_CRYOATOM_SCOPE_STAGE	0	0	0	0	0	0	Entry route selected; gold/reference benchmark labels are not used at runtime.
+Stage1	accepted with scope-review notes	0	1	0	0	0	0	Core model was accepted after conservative cleanup, but ambiguous fragments remain in expert-review queue.
+Stage2	region-level triage and candidate actions	54	4	0	0	52	0	Rows marked LOCAL_QC_REQUIRED or RETURN_STAGE1 are not final failures; they tell the expert where the current action family is insufficient.
+Stage3	side-chain/detail pass	0	1	0	0	1	0	Accepted patches are promoted; no-op, partial, or rejected events remain auditable and do not overwrite the protected model.
+Stage4	not recorded in this table	0	0	0	0	0	0	No complete stage-level runtime record for this sample/report.

@@ -1,0 +1,4 @@
+model_role	path	runtime_or_posthoc
+initial_model	structures/cryoatom_init.cif	runtime input
+final_promoted_model	structures/cryoforge_final.cif	runtime output
+gold_audit_model	structures/gold_posthoc_audit.cif	post hoc benchmark only

@@ -1,0 +1,318 @@
+{
+  "rule_policy_version": "deterministic_action_rule_policy_v1_2_stage1_gapfill_v2b_20260608",
+  "role": "Deterministic error-to-action policy used as a rule baseline and safety/action mask source for GNN/RL comparisons. It must not use post-action outcome labels when selecting actions.",
+  "selection_mode": "priority_first_available_action",
+  "exclude_route_preflight_for_repair_baseline": true,
+  "prefer_mature_actions": true,
+  "action_runtime_gates": {
+    "LOCAL_CHAIN_MAP_PLACEMENT": {
+      "status": "experimental_gated",
+      "runtime_gold_usage": "forbidden",
+      "benchmark_gold_usage": "offline_only_after_execution",
+      "max_current_full_map_z": 0.5,
+      "min_nearby_gain_z": 0.5,
+      "coarse_translation_gain": "record_feature_only_not_hard_gate",
+      "auto_accept_label": "high_confidence_mapfit_improved",
+      "review_only_labels": [
+        "aggressive_move_review_only",
+        "low_confidence_mapfit_improved_review"
+      ],
+      "no_patch_labels": [
+        "small_change_no_accept"
+      ],
+      "rollback_labels": [
+        "rollback_map_or_halfmap_regression"
+      ],
+      "evidence": {
+        "original_candidates": 109,
+        "original_high_confidence_accept": 15,
+        "original_rollback": 32,
+        "recommended_candidates": 63,
+        "recommended_high_confidence_accept": 14,
+        "recommended_rollback": 9,
+        "recommended_output_root": "outputs/cryoatom_stage1_mapfit_anomaly"
+      }
+    }
+  },
+  "maturity_rank": {
+    "mature_split_first_coordinate_repair": 0,
+    "submit_ready_split_first_composite_repair": 1,
+    "mature_submit_ready_stage1_gapfill_v2b": 1,
+    "mature_coordinate_repair": 2,
+    "conservative_management": 3,
+    "experimental_anchor_rebuild_coordinate_repair": 4,
+    "experimental_coordinate_repair": 5,
+    "experimental_mapfit_placement_coordinate_repair": 5,
+    "restricted_micro_regularizer": 6,
+    "deprecated_legacy_coordinate_repair": 7,
+    "submit_ready_map_first_gap_repair": 1,
+    "submit_ready_reference_guided_lowconfidence_gap_repair": 2,
+    "planned_coordinate_repair": 8,
+    "planned_reference_guided_coordinate_repair": 9,
+    "route_preflight": 10,
+    "unknown": 99
+  },
+  "stage_default_action_priority": {
+    "1": [
+      "FALSE_LINK_SPLIT_ONLY",
+      "SPLIT_THEN_LOCAL_STITCH",
+      "DELETE_WRONG_TRACE_AND_REBUILD_FROM_ANCHORS",
+      "GAPFILL_V2B_CONNECTIVITY_REPAIR",
+      "LOCAL_BACKBONE_STITCH",
+      "SHORT_GAP_POLYALA_BUILD",
+      "REF_GUIDED_GAP_BRIDGE_LOWCONF",
+      "MISSING_FRAGMENT_BUILD",
+      "ANCHOR_TO_ANCHOR_BACKBONE_REBUILD",
+      "DELETE_BAD_FRAGMENT",
+      "LOCAL_CHAIN_MAP_PLACEMENT",
+      "BACKBONE_ONLY_RSR",
+      "BREAK_BAD_LINK"
+    ],
+    "2": [
+      "SKIP_STAGE2_STABLE_ACCEPT",
+      "BACKBONE_ONLY_RSR",
+      "TORSION_WINDOW_RSR",
+      "PEPTIDE_FLIP",
+      "BACKBONE_CRANKSHAFT_WINDOW",
+      "BACKBONE_GEOMETRY_CLEANUP"
+    ],
+    "3": [
+      "SIDECHAIN_ROTAMER_FIX",
+      "COOT_LOCAL_RSR"
+    ],
+    "4": [
+      "TRIM_UNSUPPORTED_RESIDUES",
+      "POLYALA_DOWNGRADE",
+      "DELETE_UNSUPPORTED_SEGMENT",
+      "KEEP_UNCERTAIN",
+      "ESCALATE_TO_EXPERT_REVIEW"
+    ]
+  },
+  "level1_action_priority": {
+    "BROKEN_BACKBONE_CONNECTIVITY": [
+      "FALSE_LINK_SPLIT_ONLY",
+      "SPLIT_THEN_LOCAL_STITCH",
+      "DELETE_WRONG_TRACE_AND_REBUILD_FROM_ANCHORS",
+      "BACKBONE_ONLY_RSR",
+      "BREAK_BAD_LINK"
+    ],
+    "MISSING_OR_UNBUILT_FRAGMENT": [
+      "GAPFILL_V2B_CONNECTIVITY_REPAIR",
+      "SHORT_GAP_POLYALA_BUILD",
+      "LOCAL_BACKBONE_STITCH",
+      "REF_GUIDED_GAP_BRIDGE_LOWCONF",
+      "MISSING_FRAGMENT_BUILD",
+      "ANCHOR_TO_ANCHOR_BACKBONE_REBUILD",
+      "DELETE_WRONG_TRACE_AND_REBUILD_FROM_ANCHORS"
+    ],
+    "REGISTER_OR_CHAIN_CORRESPONDENCE": [
+      "REGISTER_SHIFT_REALIGN",
+      "PRIOR_PREFLIGHT",
+      "AF_RESTRAINTED_LOCAL_RSR",
+      "DELETE_WRONG_TRACE_AND_REBUILD_FROM_ANCHORS"
+    ],
+    "MAP_FIT_ANOMALY": [
+      "LOCAL_CHAIN_MAP_PLACEMENT",
+      "LOCAL_RIGID_BODY_FIT",
+      "COOT_LOCAL_RSR"
+    ],
+    "BACKBONE_LOCAL_MISFIT": [
+      "COOT_LOCAL_RSR",
+      "PEPTIDE_FLIP",
+      "TORSION_WINDOW_RSR",
+      "BACKBONE_CRANKSHAFT_WINDOW",
+      "LOCAL_RIGID_BODY_FIT"
+    ],
+    "SIDECHAIN_OR_LOCAL_CLASH": [
+      "SIDECHAIN_ROTAMER_FIX",
+      "COOT_LOCAL_RSR"
+    ],
+    "UNSUPPORTED_OR_DATA_LIMITED_REGION": [
+      "TRIM_UNSUPPORTED_RESIDUES",
+      "POLYALA_DOWNGRADE",
+      "DELETE_UNSUPPORTED_SEGMENT",
+      "KEEP_UNCERTAIN",
+      "ESCALATE_TO_EXPERT_REVIEW"
+    ]
+  },
+  "level2_action_priority": {
+    "false_peptide_connectivity_like": [
+      "FALSE_LINK_SPLIT_ONLY",
+      "SPLIT_THEN_LOCAL_STITCH",
+      "BACKBONE_ONLY_RSR",
+      "BREAK_BAD_LINK"
+    ],
+    "false_link_excess_like": [
+      "FALSE_LINK_SPLIT_ONLY",
+      "SPLIT_THEN_LOCAL_STITCH",
+      "DELETE_WRONG_TRACE_AND_REBUILD_FROM_ANCHORS",
+      "BACKBONE_ONLY_RSR",
+      "BREAK_BAD_LINK"
+    ],
+    "fragmented_local_segment_like": [
+      "GAPFILL_V2B_CONNECTIVITY_REPAIR",
+      "SPLIT_THEN_LOCAL_STITCH",
+      "LOCAL_BACKBONE_STITCH",
+      "SHORT_GAP_POLYALA_BUILD",
+      "DELETE_WRONG_TRACE_AND_REBUILD_FROM_ANCHORS",
+      "MISSING_FRAGMENT_BUILD"
+    ],
+    "fragment_gap_like": [
+      "GAPFILL_V2B_CONNECTIVITY_REPAIR",
+      "SHORT_GAP_POLYALA_BUILD",
+      "LOCAL_BACKBONE_STITCH",
+      "REF_GUIDED_GAP_BRIDGE_LOWCONF",
+      "MISSING_FRAGMENT_BUILD",
+      "ANCHOR_TO_ANCHOR_BACKBONE_REBUILD"
+    ],
+    "short_gap_missing_fragment_like": [
+      "GAPFILL_V2B_CONNECTIVITY_REPAIR",
+      "SHORT_GAP_POLYALA_BUILD",
+      "LOCAL_BACKBONE_STITCH",
+      "MISSING_FRAGMENT_BUILD",
+      "ANCHOR_TO_ANCHOR_BACKBONE_REBUILD"
+    ],
+    "missing_fragment_like": [
+      "GAPFILL_V2B_CONNECTIVITY_REPAIR",
+      "SHORT_GAP_POLYALA_BUILD",
+      "MISSING_FRAGMENT_BUILD",
+      "REF_GUIDED_GAP_BRIDGE_LOWCONF",
+      "ANCHOR_TO_ANCHOR_BACKBONE_REBUILD",
+      "DELETE_WRONG_TRACE_AND_REBUILD_FROM_ANCHORS"
+    ],
+    "missing_fragment_or_unbuilt_density_like": [
+      "GAPFILL_V2B_CONNECTIVITY_REPAIR",
+      "SHORT_GAP_POLYALA_BUILD",
+      "MISSING_FRAGMENT_BUILD",
+      "ANCHOR_TO_ANCHOR_BACKBONE_REBUILD",
+      "LOCAL_BACKBONE_STITCH",
+      "REF_GUIDED_GAP_BRIDGE_LOWCONF",
+      "DELETE_WRONG_TRACE_AND_REBUILD_FROM_ANCHORS"
+    ],
+    "register_shift_like": [
+      "REGISTER_SHIFT_REALIGN",
+      "PRIOR_PREFLIGHT",
+      "AF_RESTRAINTED_LOCAL_RSR",
+      "DELETE_WRONG_TRACE_AND_REBUILD_FROM_ANCHORS"
+    ],
+    "chain_correspondence_like": [
+      "REGISTER_SHIFT_REALIGN",
+      "PRIOR_PREFLIGHT",
+      "AF_RESTRAINTED_LOCAL_RSR"
+    ],
+    "map_fit_anomaly_like": [
+      "LOCAL_CHAIN_MAP_PLACEMENT",
+      "LOCAL_RIGID_BODY_FIT",
+      "COOT_LOCAL_RSR"
+    ],
+    "local_chain_or_copy_mapfit_anomaly_like": [
+      "LOCAL_CHAIN_MAP_PLACEMENT"
+    ],
+    "peptide_flip_like": [
+      "PEPTIDE_FLIP",
+      "COOT_LOCAL_RSR",
+      "TORSION_WINDOW_RSR"
+    ],
+    "short_torsion_window_like": [
+      "TORSION_WINDOW_RSR",
+      "BACKBONE_CRANKSHAFT_WINDOW",
+      "COOT_LOCAL_RSR"
+    ],
+    "local_pose_rsr_like": [
+      "COOT_LOCAL_RSR",
+      "LOCAL_RIGID_BODY_FIT",
+      "TORSION_WINDOW_RSR"
+    ],
+    "sidechain_rotamer_like": [
+      "SIDECHAIN_ROTAMER_FIX",
+      "COOT_LOCAL_RSR"
+    ],
+    "sidechain_clash_pose_like": [
+      "SIDECHAIN_ROTAMER_FIX",
+      "COOT_LOCAL_RSR"
+    ],
+    "weak_density_non_actionable": [
+      "TRIM_UNSUPPORTED_RESIDUES",
+      "POLYALA_DOWNGRADE",
+      "DELETE_UNSUPPORTED_SEGMENT",
+      "KEEP_UNCERTAIN",
+      "ESCALATE_TO_EXPERT_REVIEW"
+    ],
+    "overbuilt_unsupported_segment": [
+      "TRIM_UNSUPPORTED_RESIDUES",
+      "POLYALA_DOWNGRADE",
+      "DELETE_UNSUPPORTED_SEGMENT"
+    ]
+  },
+  "map_support_action_overrides": {
+    "full_and_half_map_unsupported": [
+      "TRIM_UNSUPPORTED_RESIDUES",
+      "POLYALA_DOWNGRADE",
+      "DELETE_UNSUPPORTED_SEGMENT",
+      "KEEP_UNCERTAIN",
+      "ESCALATE_TO_EXPERT_REVIEW",
+      "FALSE_LINK_SPLIT_ONLY",
+      "REF_GUIDED_GAP_BRIDGE_LOWCONF"
+    ],
+    "half_map_unsupported": [
+      "FALSE_LINK_SPLIT_ONLY",
+      "SPLIT_THEN_LOCAL_STITCH",
+      "GAPFILL_V2B_CONNECTIVITY_REPAIR",
+      "SHORT_GAP_POLYALA_BUILD",
+      "REF_GUIDED_GAP_BRIDGE_LOWCONF",
+      "TRIM_UNSUPPORTED_RESIDUES",
+      "POLYALA_DOWNGRADE",
+      "KEEP_UNCERTAIN"
+    ],
+    "full_map_unsupported": [
+      "FALSE_LINK_SPLIT_ONLY",
+      "GAPFILL_V2B_CONNECTIVITY_REPAIR",
+      "SHORT_GAP_POLYALA_BUILD",
+      "REF_GUIDED_GAP_BRIDGE_LOWCONF",
+      "MISSING_FRAGMENT_BUILD",
+      "ANCHOR_TO_ANCHOR_BACKBONE_REBUILD",
+      "TRIM_UNSUPPORTED_RESIDUES",
+      "POLYALA_DOWNGRADE",
+      "KEEP_UNCERTAIN"
+    ]
+  },
+  "reference_guided_actions": [
+    "AF_RESTRAINTED_LOCAL_RSR",
+    "ANCHOR_TO_ANCHOR_BACKBONE_REBUILD",
+    "MISSING_FRAGMENT_BUILD",
+    "REF_GUIDED_GAP_BRIDGE_LOWCONF"
+  ],
+  "low_confidence_reference_guided_actions": [
+    "REF_GUIDED_GAP_BRIDGE_LOWCONF"
+  ],
+  "reference_guided_requires_local_map_compatibility": true,
+  "usable_reference_classes": [
+    "high"
+  ],
+  "low_confidence_reference_guided_gate": {
+    "reference_adaptation_ok_statuses": [
+      "ok"
+    ],
+    "min_reference_target_coverage": 0.3,
+    "min_reference_target_ca_pairs": 3,
+    "max_region_length": 12,
+    "allowed_map_limited_classes": [
+      "map_support_partial",
+      "map_support_unknown",
+      "low_half_map_support",
+      "half_map_unsupported",
+      "full_map_unsupported",
+      "full_and_half_map_unsupported"
+    ],
+    "allowed_reference_classes": [
+      "high",
+      "medium",
+      "low",
+      "missing",
+      "not_evaluable"
+    ],
+    "block_labels": [
+      "reference_unusable_or_map_conflict_non_actionable"
+    ]
+  }
+}

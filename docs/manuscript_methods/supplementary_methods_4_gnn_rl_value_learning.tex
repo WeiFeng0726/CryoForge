@@ -1,0 +1,127 @@
+﻿\section*{Supplementary Methods 4. Stage-specific GNN/RL decision model, replay learning, reward normalization and ablation design}
+
+\subsection*{Purpose and scope}
+
+The learning layer in CryoForge was designed to rank candidate repair regions and legal repair actions after deterministic stage routing, QC-Gate filtering and legality checks. It was not a free-form autonomous editor. Instead, it operated as a constrained value-learning module that assigned scores to stage-eligible region-action pairs and passed ranked candidates to the rollback-protected execution controller.
+
+This Supplementary Method describes the technical details supporting the main-text analysis of learned decision layers in Fig.~3. The central question was whether graph-based decision models could reduce low-value candidate regions and harmful action choices compared with deterministic rule-only selection, while preserving high recall for validated improvements. Stage0 route prediction and Stage2/Stage3 repair-action selection were treated as learning-guided decision problems. Stage1 GapFill was retained primarily as a deterministic connectivity-completion stage controlled by anchor stability, gap length, local map support and backend readiness, because its current mature backend is a constrained gap-completion procedure rather than a broad action-ranking problem.
+
+\subsection*{Policy state}
+
+Each repair decision was represented as a stage-specific policy state. The state combined a focal region graph, sample-level context, stage-route context, candidate-action metadata and legality information. At inference time, the learning model received only deployable evidence: map-derived features, half-map/FSC-Q-derived reliability signals when available, local geometry and connectivity descriptors, sequence information when legally available, reference compatibility only when locally map-compatible, action registry metadata and previous repair/QC history. Deposited benchmark models were not used at runtime.
+
+For a candidate region \(r\), action \(a\), stage \(s\) and repair round \(t\), the state was written as
+\[
+S_{s,t}(r,a)=\{G_r, C_{\mathrm{sample}}, C_{\mathrm{stage}}, M_a, L_a, H_t\},
+\]
+where \(G_r\) is the residue-level graph, \(C_{\mathrm{sample}}\) denotes sample-mode context, \(C_{\mathrm{stage}}\) denotes current stage and routing context, \(M_a\) denotes action metadata, \(L_a\) is the legal-action mask and \(H_t\) summarizes previous repair attempts and post-QC outcomes.
+
+\subsection*{Residue graph and features}
+
+The focal graph contained residues in the candidate region together with local sequence and spatial neighbors. Sequential edges represented peptide adjacency, while spatial edges connected residues within the local neighborhood. Additional edge annotations recorded connectivity gaps, suspected false links, local fragment boundaries, proximity to unresolved masks and, when available, local correspondence to a permitted reference model.
+
+Node and graph features included:
+
+\begin{itemize}
+    \item local density-fit and Q-score summaries;
+    \item half-map consistency and FSC-Q reliability summaries;
+    \item geometry descriptors, including local backbone geometry, peptide/torsion status, clash, rotamer and side-chain completeness signals;
+    \item connectivity descriptors, including gap length, anchor residues, break count, fragment count and false-link indicators;
+    \item error-type features derived from stage-specific region classifiers;
+    \item local map-support class and data-limited flags;
+    \item reference/AF compatibility features, used only when reference evidence was locally map-compatible;
+    \item repair history, including prior accepted edits, unresolved masks, previous rollback status and previous QC outcome.
+\end{itemize}
+
+Gold-derived agreement features were used only for offline benchmark label construction, training audit and post hoc evaluation. They were not included in deployable runtime feature vectors.
+
+\subsection*{Action registry and legality mask}
+
+The action registry defined the trained action identities, backend availability, stage eligibility, required inputs, expected scope, risk tags, QC bundle and allowed evidence sources for each action. The learning model scored only actions that passed the deterministic legality mask. Actions were masked if they were incompatible with the current stage, lacked a backend, required missing inputs, conflicted with the region diagnosis, overlapped an unresolved mask, required a reference that was not locally map-compatible, or had recently failed under an equivalent local state.
+
+This legality mask was shared by the rule-only baseline, the GNN-only model, the GNN/RL value head and the LLM supervisor. Consequently, no comparison method could select an illegal or unavailable action. This design allowed the learning analysis to focus on ranking within a safe action set rather than on rediscovering hard feasibility constraints.
+
+\subsection*{Model architecture}
+
+The model used a graph neural network encoder to convert the residue graph \(G_r\) into a region embedding. Candidate actions were represented by learned action embeddings augmented with symbolic action metadata, including action family, stage, intervention level, required inputs, backend readiness and risk tags. The region embedding, action embedding and context features were fused into a region-action representation.
+
+Two prediction heads were used:
+
+\begin{itemize}
+    \item an actionability filtering head, which predicted whether a candidate region should be retained for stage-specific repair or skipped/masked;
+    \item a contextual Q head, which estimated the utility of legal candidate actions in the current stage context.
+\end{itemize}
+
+The actionability head was used primarily for region filtering and recall-preserving workload reduction. The contextual Q head was used for action ranking among legal actions. For GNN-only ablations, action ranking used the supervised expected-gain score without replay-based value refinement. For GNN/RL, the contextual Q value combined supervised warm-start predictions with replay-buffer value refinement.
+
+\subsection*{Stage-specific use}
+
+Stage0 used learned route prediction to support triage, including whether a sample-mode should proceed to staged local repair, global recovery/rebuild review, data-limited handling or no-action/stable handling.
+
+Stage1 was treated differently from Stage2 and Stage3. The mature Stage1 GapFill path was controlled mainly by deterministic evidence checks: gap length, local anchor stability, map/half-map support, sequence availability, backend readiness and safety gates. The Stage1 exported records were retained in the Fig.~3 source tables for completeness, but per-region GNN/RL scores were intentionally blank for Stage1 in the current registry because Stage1 execution is not yet a general learned action-ranking layer.
+
+Stage2 used the learned models to filter backbone/local-pose candidates and rank legal actions such as backbone geometry cleanup, anchor-locked idealization and local pose correction. Stage3 used the learned models to filter side-chain/local-detail candidates and rank legal actions such as side-chain completion, rotamer correction and local detail cleanup.
+
+\subsection*{Training labels and replay buffer}
+
+Training labels were derived from post-action repair trajectories and QC-gated outcomes. For region filtering, positive labels corresponded to regions for which at least one safe, validated or accepted improvement existed under the stage-specific action panel. Negative or non-retained labels included stable acceptable regions, no-effective-gain regions, data-limited regions, action-inapplicable regions and rollback-protected regions. Not-executed or preflight-blocked actions were encoded as inapplicable or masked rather than as scientific action failures.
+
+For action-value learning, each executed or evaluable region-action pair was assigned a utility target based on post-QC outcome. The replay buffer included stage, region, action, legal-mask, pre-action state, post-action QC outcome, rollback state, promotion state and reward components. Replayed trajectories were versioned by stage and QC policy so that reward labels remained comparable within a training run.
+
+\subsection*{Reward normalization}
+
+Outcome rewards were normalized to a bounded utility scale. Positive reward was assigned to validated improvement, map-supported improvement, partial improvement and low-confidence but safe completion. Neutral or weakly positive reward was assigned to stable acceptable outcomes and no-action cases in which the region was already sufficiently resolved. Negative reward was assigned to no-effective-gain edits, rollback, harmful local regression, unsafe geometry or map deterioration and action failures that produced invalid post-action candidates.
+
+Preflight-blocked and not-executed records were not treated as ordinary failed repairs. They were used to train actionability and legality/risk recognition rather than to penalize the scientific value of an action that was never executed. Technical failures such as missing backend output, missing post-QC evidence or parsing failure were tracked separately from true structural regression.
+
+The utility target can be summarized as
+\[
+Q^{*}(s,a)=R_{\mathrm{quality}}+R_{\mathrm{connectivity}}+R_{\mathrm{completeness}}
+-P_{\mathrm{risk}}-P_{\mathrm{compute}}-P_{\mathrm{rollback}}-P_{\mathrm{technical}}.
+\]
+where quality, connectivity and completeness rewards were stage-specific, and risk, compute, rollback and technical penalties were normalized before model fitting.
+
+\subsection*{Supervised warm-start and value refinement}
+
+Training proceeded in two linked steps. First, the GNN heads were warm-started using supervised labels from QC-derived region/action outcomes. This step provided stable region filtering, expected-gain prediction and expected-risk prediction. Second, the contextual Q head was refined using a replay buffer of repair trajectories. Value refinement used target-network stabilization and Double-DQN-style action evaluation: the online head selected the best legal action, while the target head evaluated the selected action for the bootstrapped target. This reduced overestimation of high-risk actions and made the learned policy more conservative in regions with uncertain evidence.
+
+The model was not allowed to override hard legality constraints or post-action QC. At inference, learned scores affected ranking and workload reduction only within the deterministic safety shell.
+
+\subsection*{Inference policy}
+
+During inference, each region first passed the stage-specific repairability and legality gates. Stage2 retained candidate regions by predicted actionability and then ranked legal actions by predicted Q. Stable-accept and high-risk guards suppressed actions whose predicted gain was marginal, whose predicted risk was high, or whose current local state was already acceptable. Stage3 similarly ranked legal side-chain/detail actions by predicted Q, but allowed low-confidence chemical-completeness actions only when map regression, geometry regression and neighbor damage guards were not triggered.
+
+For action selection, the GNN/RL policy selected the highest-Q legal non-skip action unless a stable-skip guard or high-risk guard took precedence. The selected action was then passed to the execution controller, which generated a candidate model, ran local post-QC, and either promoted or rejected the candidate. Final accept-versus-rollback decisions remained deterministic QC-controller decisions rather than direct neural-network outputs.
+
+\subsection*{Ablation design}
+
+We compared five decision policies:
+
+\begin{itemize}
+    \item \textbf{Rule candidate pool}: all candidates released by deterministic stage rules and masks;
+    \item \textbf{Rule-only}: deterministic priority rules within the legal action set;
+    \item \textbf{GNN-only}: supervised GNN region/action scores without replay-based Q refinement;
+    \item \textbf{GNN/RL}: GNN warm-start plus contextual Q value refinement;
+    \item \textbf{Oracle-best}: post hoc upper bound selecting the best observed legal action, used only for evaluation.
+\end{itemize}
+
+The primary region-filtering metrics were precision, recall, workload retained, false-positive-like candidate retention, false-positive reduction and average precision. The primary action-selection metrics were good-action hit rate, oracle-best action match rate, harmful-action selection rate and mean action regret. Oracle-best used post hoc outcomes and was never available to the runtime agent.
+
+\subsection*{Fig.~3 source denominators}
+
+The Stage2 region-filtering analysis contained 9,395 candidate regions, of which 1,075 were validated-improved positives. The Stage3 region-filtering analysis contained 17,219 candidate regions, of which 15,969 were positives. Stage1 contributed 5,443 executor-only GapFill event records to Fig.~3 source accounting, but did not contribute per-region GNN/RL scores in the current registry.
+
+At 99\% validated-improved recall in Stage2, the rule-only baseline retained 96.3\% of candidate workload and 95.9\% of false-positive-like candidates. GNN-only retained 31.0\% of candidate workload and 22.2\% of false-positive-like candidates. GNN/RL retained 32.4\% of candidate workload and 23.8\% of false-positive-like candidates. At 95\% recall, GNN/RL retained only 2.5\% of false-positive-like candidates, compared with 67.9\% for rule-only.
+
+Stage2 average precision improved from 0.204 for rule-only to 0.943 for GNN-only and 0.945 for GNN/RL. Stage3 was closer to ceiling: average precision was 0.983 for rule-only and 1.000 for both GNN-only and GNN/RL.
+
+\subsection*{Action-selection results}
+
+For Stage2 action selection, GNN/RL improved the oracle-best action match rate from 0.951 for rule-only to 0.983, reduced harmful-action selection from 2.8\% to 2.1\%, and reduced mean action regret from 0.0176 to 0.0042. GNN-only improved oracle-best action matching to 0.971 but had a higher harmful-action rate of 4.1\%, showing that replay-based Q refinement added value beyond supervised gain prediction.
+
+For Stage3 action selection, the deterministic rule baseline already achieved a high good-action hit rate of 0.951 but matched the oracle-best action only 0.308 of the time. GNN-only and GNN/RL increased oracle-best action matching to 0.999 and 0.996, respectively, while reducing harmful-action selection from 4.9\% to 4.1\%. Across Stage2 and Stage3 combined, GNN/RL achieved a good-action hit rate of 0.917, an oracle-best match rate of 0.992, a harmful-action selection rate of 3.4\%, and a mean action regret of 0.0015, approaching the oracle-best upper bound while remaining constrained by runtime legality and QC safeguards.
+
+\subsection*{Interpretation}
+
+These analyses support two conclusions. First, most of the learning benefit in candidate filtering occurred in Stage2, where deterministic rules released many local-pose/backbone candidates that did not ultimately produce validated improvements. Second, the replay-refined Q head was most useful for action selection rather than for broad region discovery: it reduced harmful choices and action regret while preserving hard legality constraints and rollback safety. The final learned layer therefore functions as a constrained decision-prior and value-ranking system, not as an unconstrained autonomous repair engine.
+

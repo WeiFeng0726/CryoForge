@@ -1,0 +1,6 @@
+category	count	example	expert_next_step
+needs local QC before action	314	Stage2 1:12-14	Check local map/half-map/geometry evidence before spending repair time.
+needs Stage1 reroute / wider window	191	Stage2 1:7-7	Inspect boundary; retry as gap/connectivity or larger-window repair rather than local polish.
+stable enough; no forced repair	3	Stage2 R:220-222	Do not spend more automated actions unless expert requests extra polishing.
+legal action no-op but problem remains	2	Stage3 R:87-87	Suppress weak actions; consider manual edit, new action, or Stage4.
+low-confidence or partial improvement	2	Stage3 :-	Can be useful for expert time-saving, but should not be labeled fully resolved.

@@ -1,0 +1,194 @@
+{
+  "qc_gate_policy_version": "qc_gate_v1_7_stage3_sidechain_completion_20260618",
+  "principle": "QC-Gate is an independent repairability and adjudication layer. It now runs both before action submission and after action execution. It is map-first, half-map-aware, reference-aware only when map-compatible, and never uses benchmark gold for runtime decisions. Low-density regions are not automatically non-repairable: short, anchored/modelable, locally reference-compatible regions may enter conservative low-confidence repair. Reference/AF conflict does not by itself make a region non-repairable; it only blocks reference-guided actions and reroutes the region to map-first repairability checks. Stage3 separates high-confidence map-supported sidechain fitting from low-confidence sidechain completion/geometry regularization. When sidechain density is weak but backbone is stable, Stage3 may complete sidechains for chemical completeness and clash/rotamer sanity, but the result must be labeled low-confidence and must not be claimed as map-resolved. Only discontinuous density, unstable anchors, poor half-map/FSC-Q support, no unique density path, reference-map conflict for reference-guided actions, or unsafe detail edits are routed away from forced repair.",
+  "source_outcome_columns": [
+    "oracle_outcome",
+    "benchmark_outcome",
+    "benchmark_qc_outcome",
+    "outcome",
+    "final_outcome_label",
+    "deployable_outcome"
+  ],
+  "positive_outcomes": [
+    "improved",
+    "partial_improved",
+    "map_only_improved"
+  ],
+  "mixed_outcomes": [
+    "mixed"
+  ],
+  "neutral_outcomes": [
+    "unchanged",
+    "inconclusive"
+  ],
+  "non_evaluable_outcomes": [
+    "not_executed",
+    "preflight_masked",
+    "stage_ineligible",
+    "upstream_blocked"
+  ],
+  "map_supported_classes": [
+    "map_supported"
+  ],
+  "map_unsupported_classes": [
+    "full_map_unsupported",
+    "half_map_unsupported",
+    "full_and_half_map_unsupported"
+  ],
+  "true_regression_worse_subclasses": [
+    "worse_map_supported_true_regression"
+  ],
+  "density_limited_worse_subclasses": [
+    "worse_full_and_half_map_unsupported",
+    "worse_full_map_unsupported",
+    "worse_half_map_unsupported"
+  ],
+  "af_high_confidence_classes": [
+    "high"
+  ],
+  "af_context_only_classes": [
+    "medium"
+  ],
+  "af_do_not_weight_classes": [
+    "low",
+    "not_evaluable",
+    "missing"
+  ],
+  "low_density_repairability": {
+    "short_region_max_length": 12,
+    "min_reference_target_ca_pairs": 3,
+    "min_reference_target_coverage": 0.3,
+    "modelable_map_signal_status": [
+      "modelable_signal_supported",
+      "modelable_signal_ambiguous"
+    ],
+    "reference_adaptation_ok_status": [
+      "ok"
+    ]
+  },
+  "reference_guided_actions": [
+    "AF_RESTRAINTED_LOCAL_RSR",
+    "MISSING_FRAGMENT_BUILD",
+    "ANCHOR_TO_ANCHOR_BACKBONE_REBUILD",
+    "REF_GUIDED_GAP_BRIDGE_LOWCONF",
+    "REFERENCE_GUIDED_SIDECHAIN_COMPLETE_LOWCONF"
+  ],
+  "low_confidence_reference_guided_actions": [
+    "REF_GUIDED_GAP_BRIDGE_LOWCONF",
+    "REFERENCE_GUIDED_SIDECHAIN_COMPLETE_LOWCONF"
+  ],
+  "backbone_only_low_density_actions": [
+    "FALSE_LINK_SPLIT_ONLY",
+    "SPLIT_THEN_LOCAL_STITCH",
+    "DELETE_WRONG_TRACE_AND_REBUILD_FROM_ANCHORS",
+    "BREAK_BAD_LINK",
+    "BACKBONE_ONLY_RSR",
+    "GAPFILL_V2B_CONNECTIVITY_REPAIR",
+    "LOCAL_BACKBONE_STITCH",
+    "SHORT_GAP_POLYALA_BUILD",
+    "COOT_LOCAL_RSR",
+    "BACKBONE_GEOMETRY_CLEANUP",
+    "ANCHOR_LOCKED_BACKBONE_IDEALIZE",
+    "GEOMETRY_ONLY_LOWCONF_REGULARIZE",
+    "PEPTIDE_FLIP",
+    "LOCAL_RIGID_BODY_FIT",
+    "TORSION_WINDOW_RSR",
+    "BACKBONE_CRANKSHAFT_WINDOW"
+  ],
+  "sidechain_detail_actions": [
+    "SIDECHAIN_ROTAMER_FIX",
+    "SIDECHAIN_COMPLETE_FROM_SEQUENCE",
+    "CLASH_AWARE_ROTAMER_REPACK",
+    "SIDECHAIN_GEOMETRY_REGULARIZE",
+    "REFERENCE_GUIDED_SIDECHAIN_COMPLETE_LOWCONF"
+  ],
+  "low_confidence_sidechain_completion_actions": [
+    "SIDECHAIN_COMPLETE_FROM_SEQUENCE",
+    "CLASH_AWARE_ROTAMER_REPACK",
+    "SIDECHAIN_GEOMETRY_REGULARIZE",
+    "REFERENCE_GUIDED_SIDECHAIN_COMPLETE_LOWCONF"
+  ],
+  "formal_effectiveness_labels": [
+    "map_supported_positive",
+    "true_action_regression_on_map_supported_region",
+    "manual_review_map_supported_conflict",
+    "neutral_map_supported_no_clear_change"
+  ],
+  "low_confidence_effectiveness_labels": [
+    "low_density_reference_guided_positive",
+    "low_density_reference_guided_regression",
+    "low_density_reference_guided_manual_review",
+    "low_density_reference_guided_neutral",
+    "low_density_backbone_only_positive",
+    "low_density_backbone_only_regression",
+    "low_density_backbone_only_manual_review",
+    "low_density_backbone_only_neutral",
+    "low_density_sidechain_completion_positive",
+    "low_density_sidechain_completion_regression",
+    "low_density_sidechain_completion_manual_review",
+    "low_density_sidechain_completion_neutral"
+  ],
+  "positive_signal_labels": [
+    "map_supported_positive",
+    "connectivity_or_candidate_improved_but_map_limited",
+    "low_density_reference_guided_positive",
+    "low_density_backbone_only_positive",
+    "low_density_sidechain_completion_positive"
+  ],
+  "excluded_from_effectiveness_labels": [
+    "data_limited_not_actionable",
+    "attempted_on_data_limited_region",
+    "manual_review_data_limited_conflict",
+    "backend_or_action_not_ready",
+    "low_density_reference_guided_candidate_not_executed",
+    "low_density_backbone_only_candidate_not_executed",
+    "low_density_sidechain_not_actionable_trim_or_polyala",
+    "low_density_sidechain_completion_candidate_not_executed",
+    "reference_guided_blocked_map_first_reroute",
+    "reference_unusable_or_map_conflict_non_actionable",
+    "route_preflight_not_structural_qc",
+    "unknown_action_or_label_requires_audit"
+  ],
+  "post_qc_action_panels": {
+    "route_preflight": {
+      "actions": ["REGISTER_SHIFT_REALIGN", "PRIOR_PREFLIGHT", "GAP_BOUNDARY_ANCHOR_SCAN", "FRAGMENT_GRAPH_BUILD", "FRAGMENT_STITCH_PREFLIGHT"],
+      "qc_panel": ["QC_ROUTE_DECISION_AUDIT"],
+      "label_policy": "route utility only; no structural improve/worse label"
+    },
+    "sidechain_detail": {
+      "actions": ["SIDECHAIN_ROTAMER_FIX", "CLASH_AWARE_ROTAMER_REPACK", "SIDECHAIN_GEOMETRY_REGULARIZE", "LOCAL_SIDECHAIN_RSR"],
+      "qc_panel": ["QC_LOCAL_ROTAMER", "QC_LOCAL_GEOMETRY", "QC_LOCAL_DENSITY_SUPPORT"],
+      "label_policy": "accept only if sidechain/clash improves and local map does not worsen"
+    },
+    "sidechain_completion_geometry_only": {
+      "actions": ["SIDECHAIN_COMPLETE_FROM_SEQUENCE", "CLASH_AWARE_ROTAMER_REPACK", "SIDECHAIN_GEOMETRY_REGULARIZE", "REFERENCE_GUIDED_SIDECHAIN_COMPLETE_LOWCONF"],
+      "qc_panel": ["QC_LOCAL_ROTAMER", "QC_LOCAL_GEOMETRY", "QC_LOCAL_DENSITY_SUPPORT", "QC_BOUNDARY_AUDIT", "QC_LIGHT_GLOBAL_SANITY"],
+      "label_policy": "low-confidence sidechain completion: accept if sidechain completeness/rotamer/clash geometry improves, backbone and neighbors remain stable, and local map/FSC-Q do not regress; do not require sidechain density gain in weak-density regions"
+    },
+    "peptide_torsion_local_pose": {
+      "actions": ["BACKBONE_GEOMETRY_CLEANUP", "ANCHOR_LOCKED_BACKBONE_IDEALIZE", "GEOMETRY_ONLY_LOWCONF_REGULARIZE", "PEPTIDE_FLIP", "TORSION_WINDOW_RSR", "BACKBONE_CRANKSHAFT_WINDOW", "COOT_LOCAL_RSR", "LOCAL_RIGID_BODY_FIT"],
+      "qc_panel": ["QC_LOCAL_PEPTIDE_CONTINUITY", "QC_LOCAL_GEOMETRY", "QC_LOCAL_DENSITY_SUPPORT", "QC_LOCAL_HALFMAP_DENSITY_PROXY"],
+      "label_policy": "local geometry/map non-regression first; escalate to local FSC-Q only for high-risk or final-delivery candidates"
+    },
+    "connectivity_split_stitch": {
+      "actions": ["FALSE_LINK_SPLIT_ONLY", "SPLIT_THEN_LOCAL_STITCH", "GAPFILL_V2B_CONNECTIVITY_REPAIR", "LOCAL_BACKBONE_STITCH", "SHORT_GAP_POLYALA_BUILD", "BACKBONE_ONLY_RSR"],
+      "qc_panel": ["QC_LOCAL_PEPTIDE_CONTINUITY", "QC_LOCAL_GEOMETRY", "QC_BOUNDARY_AUDIT", "QC_LOCAL_DENSITY_SUPPORT", "QC_LOCAL_HALFMAP_DENSITY_PROXY", "QC_LIGHT_GLOBAL_SANITY"],
+      "label_policy": "connectivity improvement counts if geometry is safe and full/half-map does not worsen"
+    },
+    "lowconf_reference_gap_bridge": {
+      "actions": ["REF_GUIDED_GAP_BRIDGE_LOWCONF"],
+      "qc_panel": ["QC_LOCAL_PEPTIDE_CONTINUITY", "QC_LOCAL_GEOMETRY", "QC_LOCAL_DENSITY_SUPPORT", "QC_LOCAL_HALFMAP_DENSITY_PROXY", "QC_LIGHT_GLOBAL_SANITY"],
+      "label_policy": "low-confidence connectivity positive only; not a high-confidence map-resolved final-delivery label"
+    },
+    "trim_delete_polyala": {
+      "actions": ["TRIM_UNSUPPORTED_RESIDUES", "POLYALA_DOWNGRADE", "DELETE_UNSUPPORTED_SEGMENT", "DELETE_BAD_FRAGMENT"],
+      "qc_panel": ["QC_BOUNDARY_AUDIT", "QC_LOCAL_DENSITY_SUPPORT", "QC_LOCAL_GEOMETRY", "QC_LIGHT_GLOBAL_SANITY"],
+      "label_policy": "management action labels: kept_uncertain, accepted_trim, accepted_polyala_downgrade, accepted_delete_unsupported, or expert review"
+    },
+    "heavy_rebuild_prior_replace": {
+      "actions": ["LOCAL_REBUILD_SEQ", "DELETE_AND_REBUILD_SEQ", "LOCAL_REBUILD_DENSITY_ONLY", "MISSING_FRAGMENT_BUILD", "ANCHOR_TO_ANCHOR_BACKBONE_REBUILD", "REPLACE_FROM_PRIOR_LOCAL", "ANCHORED_PRIOR_MERGE", "AF_RESTRAINTED_LOCAL_RSR"],
+      "qc_panel": ["QC_LOCAL_GEOMETRY", "QC_LOCAL_DENSITY_SUPPORT", "QC_LOCAL_QSCORE", "QC_LOCAL_FSCQ", "QC_RERUN_STANDARDIZED_REGION"],
+      "label_policy": "common core plus Q-score/FSC-Q; sample refresh only for long/high-risk/final-delivery candidates"
+    }
+  }
+}

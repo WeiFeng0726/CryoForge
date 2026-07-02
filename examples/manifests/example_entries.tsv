@@ -1,0 +1,4 @@
+entry_id	emdb_id	pdb_id	resolution	split	notes
+example_01	EMD-XXXX	XXXX	3.2	test	placeholder; replace with a real EMDB/PDB pair
+example_02	EMD-YYYY	YYYY	3.6	train	placeholder; replace with a real EMDB/PDB pair
+

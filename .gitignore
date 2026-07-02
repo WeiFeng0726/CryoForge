@@ -1,0 +1,51 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Local data and run outputs
+data/
+downloads/
+outputs/
+runs/
+work/
+tmp/
+logs/
+*.log
+
+# Raw cryo-EM maps and structural coordinate files
+*.map
+*.map.gz
+*.mrc
+*.mrc.gz
+*.ccp4
+*.ccp4.gz
+*.pdb
+*.ent
+*.cif
+*.mmcif
+*.bcif
+
+# Large model/checkpoint/output artifacts
+*.pt
+*.pth
+*.ckpt
+*.pkl
+*.pickle
+*.npz
+*.npy
+*.h5
+*.hdf5
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.7z
+
+# Small static demonstration reports are intentionally versioned for GitHub Pages.
+!docs/reports/
+!docs/reports/**
+!docs/reports/**/*.cif

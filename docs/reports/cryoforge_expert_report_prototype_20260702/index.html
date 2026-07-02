@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CryoForge expert report prototypes</title>
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<main class="page">
+  <section class="topbar">
+    <div>
+      <div class="eyebrow">CryoForge report prototype</div>
+      <h1>Expert-review report examples</h1>
+      <p>Reports are separated into complete sample trajectories and boundary-case cards. Complete reports include stage status, expert-review queues, remaining work, and traceable audit TSV files.</p>
+    </div>
+    <span class="status green">Prototype v2</span>
+  </section>
+  <h2>Reports</h2>
+  <table>
+    <thead><tr><th>Sample</th><th>Case type</th><th>Status</th><th>Report</th></tr></thead>
+    <tbody>
+            <tr>
+              <td>EMD-16389 / PDB 8C29</td>
+              <td>complete sample trajectory - accepted overbuilt-fragment cleanup</td>
+              <td>Deliverable with scope-review notes</td>
+              <td><a href="samples/EMD_16389__PDB_8c29__cryoatom_with_sequence/report.html">open report</a></td>
+            </tr>
+            
+            <tr>
+              <td>EMD-11876 / PDB 7AR8</td>
+              <td>complete sample trajectory - accepted fixes plus residual audit queue</td>
+              <td>Partly repaired; expert queue remains</td>
+              <td><a href="samples/EMD_11876__PDB_7ar8__cryoatom_with_sequence/report.html">open report</a></td>
+            </tr>
+            
+            <tr>
+              <td>EMD-12087 / PDB 7B7U</td>
+              <td>boundary-case card - data-limited stop, not full trajectory</td>
+              <td>Manual review / data-limited stop</td>
+              <td><a href="samples/EMD_12087__PDB_7b7u__with_sequence/report.html">open report</a></td>
+            </tr>
+            </tbody>
+  </table>
+  <h2>Color legend</h2>
+  <table>
+    <tr><td><span class="badge accepted">green</span></td><td>Accepted repair</td></tr>
+    <tr><td><span class="badge lowconf">yellow</span></td><td>Low-confidence accepted</td></tr>
+    <tr><td><span class="badge rollback">orange</span></td><td>Rollback / QC rejected</td></tr>
+    <tr><td><span class="badge data">gray</span></td><td>Data-limited / unresolved</td></tr>
+    <tr><td><span class="badge manual">purple</span></td><td>Manual review</td></tr>
+  </table>
+</main>
+</body>
+</html>

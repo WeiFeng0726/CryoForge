@@ -1,0 +1,122 @@
+﻿\section*{Supplementary Methods 1. Benchmark assembly, data splits and external-initialization compatibility audit}
+
+\subsection*{Purpose and scope}
+
+This Supplementary Method describes how the CryoForge benchmark was assembled, how sequence-aware and sequence-free initial-model modes were generated, how train/validation/held-out test partitions were defined, and how external initial models such as CryoAtom outputs were audited for compatibility with the staged repair framework. It corresponds to the benchmark-construction and data-split description in the main Methods.
+
+The primary design goal was to evaluate local repair after initial model generation while preventing entry-level information leakage. The benchmark therefore used the cryo-EM entry as the primary split unit. All sample-modes, candidate regions, action attempts, replay records and post hoc audit labels derived from the same entry inherited the same train, validation or held-out test partition.
+
+\subsection*{Benchmark assembly}
+
+The benchmark contained 849 protein-only or protein-dominant single-particle cryo-EM entries with reported map resolutions between 2.5 and 4.0~\AA{}. Entries were stratified into three resolution bins:
+
+\begin{itemize}
+    \item 2.5--3.0~\AA{};
+    \item 3.0--3.5~\AA{};
+    \item 3.5--4.0~\AA{}.
+\end{itemize}
+
+Each bin contained 283 entries. This resolution-stratified design allowed CryoForge to compare repair burden, stage routing and action performance across high-, medium- and lower-resolution cryo-EM maps within the range where atomic model interpretation is commonly attempted.
+
+\subsection*{Required inputs}
+
+Each retained entry required the files and metadata needed for standardized initial-model generation, QC, stage routing and post hoc benchmark evaluation. Required inputs included:
+
+\begin{itemize}
+    \item a readable full cryo-EM map;
+    \item paired half maps or equivalent half-map-derived evidence when available for FSC-Q and half-map consistency analysis;
+    \item a deposited atomic model paired with the EMDB/PDB entry for post hoc audit and benchmark evaluation;
+    \item sequence information or sequence metadata sufficient to define the sequence-aware initialization mode;
+    \item map/model metadata, including resolution, entry identifiers and coordinate-frame information;
+    \item generated sequence-aware and sequence-free initial models when the corresponding initialization mode succeeded;
+    \item standardized QC outputs, including Q-score, FSC-Q, local density-support, geometry and connectivity evidence when available.
+\end{itemize}
+
+Missing evidence components were not silently imputed. Instead, availability and reliability flags were recorded in the sample-mode and region-level tables so that missing Q-score, FSC-Q, half-map or reference-compatibility evidence could be distinguished from true structural failures.
+
+\subsection*{Inclusion and exclusion criteria}
+
+Entries were included when the full map, deposited benchmark model, metadata and initialization/QC inputs were readable and internally consistent. Entries were excluded from the main protein-repair benchmark when one or more of the following applied:
+
+\begin{itemize}
+    \item reported resolution outside 2.5--4.0~\AA{};
+    \item missing or unreadable full map;
+    \item missing deposited model for post hoc benchmark audit;
+    \item non-protein-dominant system outside the scope of the current protein-focused repair agent;
+    \item severe map/model metadata inconsistency preventing reliable pairing;
+    \item coordinate-frame mismatch that could not be resolved automatically;
+    \item failed initial-model generation in both sequence-aware and sequence-free modes;
+    \item QC workspace failure that prevented construction of a minimally auditable sample-mode record.
+\end{itemize}
+
+If only one initial-model mode failed, the failed mode was recorded explicitly rather than replaced with the other mode. This preserved the distinction between sequence-aware and sequence-free initialization performance.
+
+\subsection*{Initial-model modes}
+
+Each entry was processed under two initial-model modes.
+
+\paragraph{With-sequence mode.}
+The with-sequence mode generated an initial model using the target protein sequence as an input to the model-building workflow. This mode represents the common case in which a user has a map and a target sequence before model building.
+
+\paragraph{Without-sequence mode.}
+The without-sequence mode generated an initial model without providing the target sequence during the initial model-building step. This mode tested whether the downstream repair framework could identify and manage local defects when the starting model was more density-driven and sequence assignment was less constrained.
+
+Both modes were retained as separate sample-modes under the same entry-level split. The benchmark metadata recorded whether sequence information was unavailable, withheld during initialization, or legally available to a later repair action. Downstream actions could use sequence information only when permitted by the action registry and stage-specific legality mask.
+
+\subsection*{Train, validation and held-out test splits}
+
+The 849 entries were split at the entry level into training, validation and held-out test partitions:
+
+\begin{itemize}
+    \item training: 600 entries;
+    \item validation: 120 entries;
+    \item held-out test: 129 entries.
+\end{itemize}
+
+Within each resolution bin, this corresponded to approximately 200 training entries, 40 validation entries and 43 held-out test entries. Because each entry was processed under both initial-model modes, the corresponding sample-mode counts were:
+
+\begin{itemize}
+    \item training: 1,200 sample-modes;
+    \item validation: 240 sample-modes;
+    \item held-out test: 258 sample-modes.
+\end{itemize}
+
+All candidate regions, action manifests, repair trajectories, replay-buffer records and post hoc audit labels inherited the split of their parent entry. Thus, the with-sequence and without-sequence sample-modes of the same entry were never separated across training, validation and held-out test partitions.
+
+\subsection*{Full-QC training subset}
+
+The full-QC training subset refers to the 600 paired benchmark training entries and their two initial-model modes, corresponding to 1,200 initial-model structures. This subset was used for stage-specific development, action-registry refinement, replay-buffer construction and training of learned route/action models.
+
+Full-QC status did not mean that every downstream action was executed for every region. Instead, it meant that the sample-mode had the standardized evidence required for stage-specific routing and audit: map metadata, initial model, local QC summaries, residue/region evidence, and explicit evidence-availability flags for Q-score, FSC-Q, half-map support and reference/prior compatibility. Records with unavailable evidence were retained with missingness labels so that the model could distinguish incomplete evidence from true structural regression.
+
+\subsection*{External-initialization compatibility audit}
+
+To evaluate whether CryoForge could operate beyond the primary initial-model workflow, CryoAtom-derived initial models were generated for held-out test entries and passed through the same Stage0--Stage4 repair framework. CryoAtom was treated as an external initial-model source rather than as a separate repair agent.
+
+Before CryoAtom models were released to staged repair, they underwent a compatibility audit. The audit checked:
+
+\begin{itemize}
+    \item coordinate-frame compatibility with the full map;
+    \item chain and residue correspondence when available;
+    \item C$\alpha$ break counts and peptide-connectivity continuity;
+    \item modeled-residue and modeled-C$\alpha$ coverage;
+    \item matched and unmatched modeled C$\alpha$ fractions;
+    \item deposited-reference matched C$\alpha$ fraction for post hoc audit;
+    \item ICP/Kabsch-aligned C$\alpha$ RMSD for compatible matched subsets;
+    \item evidence of overbuilt-like, scope-expanded or weak-density modeled segments.
+\end{itemize}
+
+The compatibility audit was used to determine whether a model could enter the common staged repair workflow, whether some regions should be quarantined or routed to Stage4, and whether large scope or coordinate-frame issues required global review rather than local repair.
+
+\subsection*{Deposited-reference use}
+
+The deposited atomic model was used only for post hoc benchmark audit, offline label construction under the allowed training split, and final manuscript evaluation. It was not used by the runtime repair controller, legal-action mask, GNN/RL action selection or Codex/GPT-5.5 supervisory decisions. Runtime decisions used deployable evidence: full map, half maps, local density support, geometry, connectivity, sequence when legally available, and permitted prior/reference-like evidence only when locally map-compatible.
+
+All source tables that include deposited-reference overlap, deposited-reference support, gold-derived agreement, matched C$\alpha$ fraction or reference-derived RMSD label these fields as post hoc audit fields. These fields do not represent runtime evidence.
+
+\subsection*{Benchmark outputs}
+
+For each entry and sample-mode, the benchmark records the entry identifier, resolution bin, split, initial-model mode, full-map and half-map paths, initial-model generation status, sequence-use status, QC evidence availability, Stage0 route, candidate-region records, stage-specific action attempts, repair trajectories, accepted and rolled-back edits, unresolved masks, Stage4/manual-review routes and post hoc benchmark metrics.
+
+Together, these records define the benchmark population used for staged repair development, held-out evaluation and external-initialization compatibility testing.
+

@@ -1,0 +1,5 @@
+metric	before	after	delta	interpretation
+CA atoms	7522	7126	-396.0	396 CA atoms removed from overbuilt/scope-expanded fragments.
+chain count	101	61	-40.0	Fragmented extra chains reduced while preserving core model.
+mean local map support	2.319825516322118	2.4283802925611813	0.108554776239063	Map-support proxy increased after conservative subtraction.
+positive map-support fraction	0.9949481520872108	0.9978950322761716	0.0029468801889608	Removed fragments were not needed to preserve supported model fraction.

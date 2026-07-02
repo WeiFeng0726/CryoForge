@@ -1,0 +1,2 @@
+region_id	stage	chain	residue_range	level1_error_type	level2_error_subtype	repairability	evidence_level	expert_review_priority	final_status
+EMD_12087__PDB_7b7u__with_sequence__Aa__GAPINSERT_3_1265_1277	Stage1	Aa	1265-1277	MISSING_OR_UNBUILT_FRAGMENT	weak_density_long_gap	data_limited_not_actionable	data_limited	high	stopped
