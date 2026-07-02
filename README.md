@@ -50,6 +50,12 @@ CryoForge does not assume that every low-quality region should be rebuilt. A
 region may be detected as suspicious but still be classified as data-limited,
 unsafe for automatic repair or requiring expert review.
 
+![CryoForge staged repair workflow](docs/assets/fig2a_cryoforge_workflow.png)
+
+*Schematic overview of the staged CryoForge workflow. Candidate regions are
+detected from residue-level evidence, routed through stage-specific repair
+policies, filtered by QC gates and summarized in expert-facing reports.*
+
 ## Key design principles
 
 - **Map-first runtime decisions**  
@@ -73,6 +79,26 @@ unsafe for automatic repair or requiring expert review.
   CryoForge reports what was fixed, what was accepted with low confidence, what
   was rolled back, what remains unresolved and which regions require expert
   inspection.
+
+## What do I need if I already have an initial model?
+
+CryoForge is a post-builder repair framework. If you already have an initial
+atomic model, the recommended input package is:
+
+| Input | Required? | Role |
+| --- | --- | --- |
+| Initial model (`.cif` / `.pdb`) | Required | Structure to triage and repair. |
+| Full cryo-EM map (`.mrc` / `.map`) | Required | Primary runtime evidence for local model support. |
+| Half maps | Strongly recommended | Used to separate repeatable signal from overfitting/noise. |
+| Sequence FASTA | Recommended when available | Enables sequence-aware gap filling and residue identity checks. |
+| AF/PDB/prior model | Optional | Used only as a permitted prior when locally compatible with the map. |
+| Sample-level QC table | Required by current public scripts | Q-score/FSC-Q reliability, geometry, clash and connectivity summaries. |
+| Region-candidate table | Required by current public scripts | Candidate repair windows, error subtype, repairability and map-support labels. |
+
+The current public repository exposes the staged decision, QC, reporting and
+manifest interfaces. Full end-to-end repair on a new structure also requires
+local installation of the relevant external backends, such as model-building,
+map-validation, geometry-validation and refinement tools.
 
 ## Repository contents
 
@@ -171,6 +197,32 @@ Generate example expert-review reports:
 ```bash
 python scripts/build_cryoforge_expert_report_prototypes.py
 ```
+
+Run a prepared-evidence Stage0 demo:
+
+```bash
+python scripts/run_stage0_triage.py \
+  --frozen-sample-modes examples/prepared_evidence/example_frozen_sample_modes.tsv \
+  --sample-metrics examples/prepared_evidence/example_sample_metrics.tsv \
+  --region-candidates examples/prepared_evidence/example_region_candidates.tsv \
+  --output-dir work/demo_stage0
+```
+
+Inspect the Stage0 route output:
+
+```bash
+cat work/demo_stage0/stage0_summary.json
+cat work/demo_stage0/stage0_sample_modes.tsv
+```
+
+This demo shows the public CryoForge interface for prepared evidence tables. In
+a real run, the paths and QC fields in the example TSV files should be replaced
+with evidence generated from the user's own map, half maps, initial model,
+sequence/prior files and local validation tools.
+
+The example intentionally includes multiple route types: Stage1
+connectivity/gap cases, a Stage2 backbone/local-pose case and a conservative
+selector-audit/data-limited boundary case.
 
 ## Expert-report examples
 
