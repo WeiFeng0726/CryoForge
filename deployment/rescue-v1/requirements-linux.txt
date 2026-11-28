@@ -1,0 +1,11 @@
+# Python 3.10 (64-bit Linux). No LLM service, API key or GPU is needed for 9W9H.
+numpy==1.26.4
+scipy==1.14.1
+pandas==2.2.3
+gemmi==0.7.1
+biopython==1.85
+mrcfile==1.5.4
+scikit-learn==1.7.2
+requests==2.32.3
+torch==2.6.0
+torch-geometric==2.7.0

@@ -1,0 +1,10 @@
+{
+  "python": "/shared/cryoforge/venv/bin/python",
+  "phenix": "/shared/phenix-2.0-5936",
+  "chimera": "/shared/chimera-1.19",
+  "mapq_cmd": "/shared/mapq/mapq/mapq_cmd.py",
+  "ccpem": "/shared/ccpem-1.6.0",
+  "bsoft": "/shared/bsoft",
+  "scipion": "/shared/scipion3",
+  "xmipp_build": "/shared/xmipp/build"
+}

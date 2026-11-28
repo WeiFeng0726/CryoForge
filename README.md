@@ -1,5 +1,13 @@
 # CryoForge
 
+## Start here: install and run 9W9H
+
+For a real repair from the original model and experimental maps, follow the
+[Linux/Slurm installation and run guide](deployment/rescue-v1/INSTALL.md) or the
+[illustrated user manual (PDF)](examples/9W9H/CryoForge_User_Manual.pdf).
+The procedure produces a new job, independent QC records and downloadable mmCIF coordinates.
+Installing only the Python policy package or starting the workstation preview does not run a repair.
+
 **CryoForge is an evidence-gated local repair framework for cryo-EM initial atomic models.**
 
 CryoForge is designed for the stage after an initial model has been generated or

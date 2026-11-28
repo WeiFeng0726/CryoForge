@@ -9,6 +9,7 @@
 \pagestyle{fancy}\fancyhf{}\fancyhead[L]{\small CryoForge User Manual}\fancyhead[R]{\small 9W9H / Kinesin-2--KAP3}
 \fancyfoot[L]{\footnotesize Existing-model repair}\fancyfoot[R]{\footnotesize\thepage}\renewcommand{\headrulewidth}{0.35pt}
 \setlength{\parindent}{0pt}\setlength{\parskip}{5pt}
+\setlength{\emergencystretch}{3em}
 \setlist[enumerate]{leftmargin=*,itemsep=3pt,topsep=3pt}
 \titleformat{\section}{\Large\bfseries\color{ink}}{\thesection}{.55em}{}
 \titleformat{\subsection}{\large\bfseries\color{sea}}{}{0pt}{}
@@ -21,107 +22,97 @@
 \begin{document}\color{ink}
 {\Huge\bfseries CryoForge User Manual}\par
 {\large Running the 9W9H Kinesin-2--KAP3 repair from input to final model}\par
-\section{Install the software and confirm access}
-This tutorial starts from a ModelAngelo initial model, submits a new repair of 9W9H (EMD-65777, 2.83~\AA), checks the resulting QC records and downloads the final coordinates. It uses the historical rescue-v1 compute workflow underlying manuscript Fig.~6B. No deposited model is supplied to the repair.
+This is the \textbf{existing-model, single-case} rescue-v1 example. Use a Linux x86-64 Slurm site with shared storage. It runs on CPUs; it does not require a ModelAngelo rebuild, a GPU, an LLM API key, archived repair results, or access to the developers' filesystem. The optional workstation web form is not the compute backend.
 
-\subsection{Where the software comes from}
-The manuscript gives \url{https://github.com/WeiFeng0726/CryoForge} as its code repository. With repository access, use the documented installation procedure below in a Python~3.10+ virtual environment. Have your administrator specify the supported revision; record the commit actually installed.
+\section{Get the software and make a new environment}
+
+Authenticate to this private repository with your own GitHub account. Run the following from a Linux shell on the shared filesystem. Use simple absolute paths without spaces for site installations, inputs and runs.
+
 \begin{lstlisting}
-git clone https://github.com/WeiFeng0726/CryoForge.git
+git clone --branch private-sync/9w9h-workstation-20261128 https://github.com/WeiFeng0726/CryoForge.git
 cd CryoForge
 git rev-parse HEAD
-python -m pip install -e .
-python scripts/validate_configs.py
+export REPO="$(pwd -P)" DEP="$PWD/deployment/rescue-v1"
+export WORK="$HOME/cryoforge-9w9h"
+mkdir "$WORK"
+python3.10 -m venv "$WORK/venv"
+export PY="$WORK/venv/bin/python"
+"$PY" -m pip install --upgrade pip
+"$PY" -m pip install -r "$DEP/requirements-linux.txt"
+"$PY" -m pip install "$REPO"
+"$PY" -I "$REPO/scripts/verify_installed_configs.py"
 \end{lstlisting}
-If cloning requires authorization, request read access or a versioned source distribution from the maintainer. A successful configuration check tests the policy files; it does not install the compute engine or execute a repair.
 
-\subsection{What must be deployed separately}
-\begin{tabularx}{\linewidth}{@{}L{35mm}Y@{}}
-\toprule\textbf{Component} & \textbf{What you need it for}\\ \midrule
-Policy and reporting code & Configuration, routing and reporting utilities. The historical repository documentation describes these separately from end-to-end repair.\\
-Scientific compute site & Required for Sections 3--4: frozen rescue-v1 adapters and policies, model weights, initial-model/chain preparation, AFDB prior placement, FSC-Q, map validation (Chimera/MapQ), Phenix/MolProbity and geometry/repair tools including Coot. The historical driver expects Slurm and compatible compute-node names and paths.\\
-Web workstation & Optional input form and initial diagnostics. The inspected version does not dispatch a newly uploaded 9W9H task through repair and final publication. It is not required for the Slurm workflow.\\
-Tutorial ZIP & Starting coordinates, chain FASTA, input and result checks, single-case launcher, and illustration. It is not an installer and contains no precomputed final model.\\
-\bottomrule\end{tabularx}
-
-\textbf{Before proceeding:} confirm that your site can provision an isolated rescue-v1 job directory for 9W9H. Without that deployment you can prepare and verify the inputs, but cannot complete the repair by following a web upload or Git clone alone.
+If compute nodes cannot access PyPI, download the wheels \textbf{on a compatible Linux/Python platform} with \texttt{pip download --only-binary=:all: -r requirements-linux.txt setuptools wheel packaging -d WHEELHOUSE}. Install with \texttt{--no-index --find-links WHEELHOUSE} for both pip install commands. Build dependencies also need to be in the wheelhouse. A Windows or macOS wheelhouse is not interchangeable. The pinned Python packages include PyTorch; its binary download may be large even for a CPU job.
 
 \clearpage
-\section{Prepare the 9W9H inputs}
-Extract the tutorial ZIP. Run the following from its top-level directory. The helper downloads the full map and the two independent half maps from EMDB, decompresses them and checks their SHA-256 hashes against the original case records. Allow at least 1~GB for the local inputs, in addition to the compute site's working storage.
+\section{Install external tools once per site}
+
+The repository provides the CryoForge drivers, support source archive and registries, three trained checkpoints, case input checks, stage scripts, collector and QC viewer. \textbf{It does not redistribute the following vendor tools or grant their licenses.} Install as an authorized user under the vendor terms; a site installation shared read-only by users is sufficient.
+
+\par\noindent\textbf{\texttt{python}}. Absolute path to the scientific virtual environment's \textbf{bin/python}, not the environment directory.
+\par\noindent\textbf{\texttt{phenix}}. Obtain \href{https://phenix-online.org/download/}{Phenix}; install the Linux distribution (reference: 2.0-5936). Use its installation root with \texttt{phenix\_env.sh} and its geometry libraries, not a directory containing copied executable links. Requires \texttt{phenix.validation\_cryoem}, \texttt{ramalyze}, \texttt{rotalyze}, \texttt{cbetadev} and \texttt{clashscore} under their \texttt{phenix.} names.
+\par\noindent\textbf{\texttt{chimera}, \texttt{mapq\_cmd}}. Install \textbf{UCSF Chimera classic} (reference: 1.19), then install \href{https://github.com/gregdp/mapq}{MapQ} into Chimera's \texttt{share/mapq} per its manual. Provide the Chimera root and the separate full path to the MapQ command-line frontend \texttt{mapq/mapq\_cmd.py}. ChimeraX alone does not provide this backend.
+\par\noindent\textbf{\texttt{ccpem}}. Install the \href{https://www.ccpem.ac.uk/software/downloads/}{CCP-EM v1 suite} (reference: 1.6.0) including \texttt{bin/coot-mini-rsr} and its Coot monomer dictionaries. The newer Doppio application alone is not the required executable.
+\par\noindent\textbf{\texttt{bsoft}}. Install \href{https://bsoft.ws/}{Bsoft} for Linux; \texttt{bin/blocres} must be executable.
+\par\noindent\textbf{\texttt{scipion}, \texttt{xmipp\_build}}. Install a \href{https://scipion-em.github.io/docs/}{Scipion} environment and the \href{https://github.com/I2PC/scipion-em-xmipp}{Xmipp plugin}. For the historical FSC-Q wrapper, keep the \textbf{Xmipp CMake build tree}, not just the plugin UI or a bin-only installation. The reference CPU build uses Release, CUDA/MPI/MATLAB off, linkage to Scipion on, and the Scipion prefix as CMake prefix. Required binaries under \texttt{src/xmipp/applications/programs/}: \texttt{xmipp\_volume\_from\_pdb}, \texttt{xmipp\_volume\_align}, \texttt{xmipp\_image\_convert}, \texttt{xmipp\_image\_operate}, \texttt{xmipp\_transform\_threshold}, \texttt{xmipp\_transform\_morphology}, \texttt{xmipp\_pdb\_label\_from\_volume}. Keep matching libraries under \texttt{src/xmipp} and \texttt{src/xmippCore}.
+\par\noindent\textbf{Scheduler}. An existing \href{https://slurm.schedmd.com/quickstart.html}{Slurm} CPU partition with \texttt{sbatch}, \texttt{scontrol}, \texttt{squeue}, \texttt{sacct}, Bash and GNU coreutils. The full launcher requests one node, 32 CPUs and 128 GiB. The 12-hour request is a scheduler limit, not an expected runtime. The partition must allow it or the operator must specify an appropriate limit.
+
+Copy the site profile and replace \textbf{all eight paths} with installed paths visible to compute nodes. The site profile contains no passwords or tokens.
+
 \begin{lstlisting}
-python tools/case9w9h.py inputs inputs --fetch
+cp "$DEP/site.example.json" "$WORK/site.json"
+"$PY" -I "$DEP/deploy_9w9h.py" doctor "$WORK/site.json"
 \end{lstlisting}
-If downloads are restricted, obtain the maps through the \href{https://www.ebi.ac.uk/emdb/EMD-65777}{EMD-65777 entry}, decompress them into \path{inputs/}, and run the same command without \texttt{--fetch}. A file with a different checksum must be investigated, not silently substituted.
 
-\begin{tabularx}{\linewidth}{@{}L{66mm}Y@{}}
-\toprule\textbf{File in \texttt{inputs/}} & \textbf{Role}\\ \midrule
-\path{initial.pdb} & Canonically numbered initial coordinates: 429 modeled residues. Use for the existing-model upload and before/after comparison.\\
-\path{runtime_chain_sequences.fasta} & Chain-matched construct sequences used by the repair. Do not substitute a full-length protein sequence.\\
-\path{emd_65777.map} & Full experimental density.\\
-\path{emd_65777_half_map_1.map}\newline\path{emd_65777_half_map_2.map} & Independent half maps from the same reconstruction. The display map from an archived viewer is not an alternative.\\
-\path{initializer.cif} & Additional site-preparation file: the original ModelAngelo endpoint from which preflight generates the canonical PDB. This is not a second starting model or a reference structure.\\
-\bottomrule\end{tabularx}
-
-\subsection{Hand the inputs to your compute site}
-Make the extracted tutorial and verified inputs accessible on the site's shared filesystem. Ask the operator to stage the original initializer, maps, construct records and matching preflight assets into a \emph{new} job root (Section~3). The historical preparation placed AFDB priors on two supported chains; do not substitute the deposited structure or invent a prior for an unsupported chain.
-
-\subsection{Optional: enter the same case in the web form}
-Select \textbf{Repair an existing model}, enter \texttt{9W9H} and resolution \texttt{2.83}, and attach the first five files above. Select \textbf{Save task} and keep the identifier in \textbf{My tasks}. The diagnostic worker can return half-map checks and input Phenix/MapQ results. In this version it stops there. This web task ID is \emph{not} the Slurm repair job ID; do not wait for a final download from this upload.
+The doctor checks required programs and imports. Only a completed repair exercises the native toolchains together. Other versions, schedulers or operating systems are not qualified by this example.
 
 \clearpage
-\section{Submit a new, single-case repair}
-\subsection{Administrator handoff}
-Provide the user with three absolute paths: the extracted tutorial directory, the scientific Python interpreter, and a newly provisioned rescue-v1 run root. The root must contain the site-matched \path{cpu_batch18.py}, phase scripts, model weights, configuration and source locks, case and submission manifests, and input/initializer readiness records. The readiness records must be generated by the site's intake procedure and refer to the supplied initializer and original maps. Do not copy old completion records or rewrite checksums to make a check pass.
+\section{Prepare the experimental inputs}
 
-The phase scripts and their validated dependencies must resolve to the \emph{new} working directory for writable outputs. Preflight needs the construct/entity records, chain mapping and configured AFDB resources. No new ModelAngelo build is needed with the supplied initializer. Provide an approved CPU partition, account and time allocation. This launcher targets the historical Linux/Slurm driver, not arbitrary installations of the Python package.
-
-\subsection{Submit from the cluster login shell}
-In the following Bash commands, replace each value in angle brackets with the value supplied by your operator. Use a fresh job root without previous phase receipts or repair outputs. The launcher selects only 9W9H; it does not submit the original cohort.
 \begin{lstlisting}
-export TUTORIAL_DIR='<absolute path to extracted tutorial>'
-export RUN_ROOT='<absolute path to new 9W9H run root>'
-export CF_PYTHON='<absolute path to scientific Python>'
-cd "$RUN_ROOT"
-job=$(sbatch --parsable --export=ALL --cpus-per-task=32 \
-  --mem=128G --account='<account>' --partition='<CPU partition>' \
-  --time='<site-approved time>' --output='9W9H-%j.log' \
-  "$TUTORIAL_DIR/tools/run_9w9h.sbatch")
-echo "$job"
+export EX="$REPO/examples/9W9H"
+mkdir "$WORK/maps"
+cp "$EX/inputs/initial.pdb" "$EX/inputs/runtime_chain_sequences.fasta" "$WORK/maps/"
+"$PY" "$EX/tools/case9w9h.py" inputs "$WORK/maps" --fetch
+"$PY" "$DEP/deploy_9w9h.py" priors "$WORK/priors"
+\end{lstlisting}
+
+The first command with \texttt{--fetch} downloads the full map and both half maps from \href{https://www.ebi.ac.uk/emdb/EMD-65777}{EMD-65777}. The prior downloader retrieves three \textbf{version 6} monomer predictions (P28741, Q61771, P70188) from AlphaFold DB. On an offline compute site, transfer the checked files from an online staging machine; the repair checks their hashes again. Only two chains admit placement under the original rule. Do not use the deposited 9W9H coordinates as a prior. The initializer mmCIF and canonical starting PDB are in the repository. Allow space for uncompressed maps, the Python wheel cache and intermediate QC volumes.
+
+\clearpage
+\section{Submit one repair}
+
+\begin{lstlisting}
+cd "$REPO"
+export RUN="$WORK/run-01"     # must NOT exist; do not mkdir it
+job=$(sbatch --parsable --account=YOUR_ACCOUNT --partition=YOUR_CPU_PARTITION \
+  --output="$WORK/9W9H-%j.log" "$DEP/tutorial.sbatch" \
+  "$WORK/site.json" "$RUN" "$WORK/maps" "$WORK/priors")
+job=${job%%;*}
+printf '%s\n' "$job" > "$WORK/job-id"
 squeue -j "$job"
+sacct -j "$job" --format=JobID,State,Elapsed,ExitCode
 \end{lstlisting}
-The launcher calls the installed driver in this order: \texttt{initial\_qc}, \texttt{stage1}, \texttt{connectivity\_rescue}, \texttt{stage23}, \texttt{rescue\_final}. It verifies the five prepared inputs before coordinate repair. The last group evaluates proposed rescue edits, composes the retained model and runs final QC. It stops on a failed phase or a QC hold; do not clear the job directory to retry.
 
-\textbf{Check progress.} Read \path{9W9H-<job ID>.log} and the JSON files under \path{case_status/9W9H/}. Each records the stage, exit status and, if held, its reason. When a job leaves the queue, use \texttt{sacct -j} with its ID and inspect the receipts. Leaving the queue is not evidence of successful repair.
-
-\textbf{Verification scope.} The input and result checks were tested on the completed manuscript run. The single-case launcher calls the same stage driver but has not yet been validated in a new end-to-end run on a clean deployment.
+Add your site QoS option if required. The installer checks the Slurm allocation, newly supplied volumes and initializer. It then writes fresh manifests and hashes and calls the five groups: initial QC, Stage 1, connectivity rescue, Stages 2/3, and final rescue/QC. Follow the job log and \texttt{\$RUN/case\_status/9W9H/*.json}. The deposited reference is fetched \textbf{only after final composition}, for a separate retrospective audit; outbound access to RCSB is needed at that point. If a stage is held, keep the run directory and inspect the first failed phase. Do not reset budgets or promote intermediate coordinates.
 
 \clearpage
-\section{Review QC and download your own final model}
-On the compute site, run the read-only check below. It requires all five stage groups to have completed, including the final QC phase. It verifies the composed coordinate file against its checksum ledger and confirms that the Q-score and clashscore records identify that specific model.
-\begin{lstlisting}
-"$CF_PYTHON" "$TUTORIAL_DIR/tools/case9w9h.py" result "$RUN_ROOT"
-\end{lstlisting}
-The launcher writes \path{9W9H-postQC.zip} in your job root only after these checks. A hold, missing metric file, or mismatched final model blocks collection. If the run completed but packaging was interrupted, repeat the check with \path{--zip NEW_NAME.zip}; the helper refuses to overwrite an existing archive.
+\section{Verify, download and open final QC}
 
-\subsection{Download and verify}
-From a terminal on \emph{your own computer}, use your site's SSH hostname and the actual run-root path. The new directory keeps the result separate from the inputs and any historical examples. The verification command is for Linux or WSL.
 \begin{lstlisting}
-scp <user>@<cluster>:<absolute-run-root>/9W9H-postQC.zip .
-unzip 9W9H-postQC.zip -d 9W9H-result
-cd 9W9H-result
-sha256sum -c SHA256SUMS
+"$PY" "$EX/tools/case9w9h.py" result "$RUN"
+ls -lh "$RUN/9W9H-postQC.zip"
 \end{lstlisting}
-\begin{tabularx}{\linewidth}{@{}L{48mm}Y@{}}
-\toprule\textbf{Downloaded file} & \textbf{What to inspect}\\ \midrule
-\path{final.cif} & Your new post-QC coordinates, copied from \path{final/CryoForge_postQC_rescue_v1.cif} under this run's unresolved-rescue directory.\\
-\path{receipts/} & Execution history for all five groups. A completed group means the stage ran, not that every proposed edit was accepted.\\
-\path{qc/qscore/} & Final map-fit summary and per-residue values. Check the target and its neighbors, rather than interpreting only the overall mean.\\
-\path{qc/residue_geometry/} & Clashscore, Ramachandran and rotamer validation records. Geometry and density answer different questions.\\
-\path{qc/halfmap_proxy/}, \path{qc/phenix/} & Half-map support diagnostics and the Phenix validation log. The half-map diagnostic is not FSC-Q or independent proof of repair.\\
-\bottomrule\end{tabularx}
 
-\textbf{If no ZIP appears:} inspect the first non-completed stage receipt before contacting the operator. Retain the job ID, log and original inputs. Do not rename an intermediate CIF as a final model or download the archived website example in its place.
+On your computer, from a checkout of the same revision:
+
+\begin{lstlisting}
+scp YOUR_LOGIN@YOUR_CLUSTER:/absolute/run-01/9W9H-postQC.zip .
+python deployment/rescue-v1/view_qc.py 9W9H-postQC.zip 9W9H-result --job YOUR_NUMERIC_JOB_ID
+\end{lstlisting}
+
+Open \texttt{9W9H-result/QC.html} in a browser. The report links the final mmCIF, per-residue Q-scores, geometry files, half-map support and Phenix output. Compare the displayed job ID to your scheduler receipt. The viewer fails on a wrong job ID, changed archive member or incomplete stage. A completed run does not mean every candidate edit was accepted.
 
 \clearpage
 \section{Inspect the KIF3B--KAP3 interface}
