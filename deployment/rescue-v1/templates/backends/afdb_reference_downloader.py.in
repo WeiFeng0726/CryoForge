@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import shutil
+import time
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional
+
+import requests
+
+
+RCSB_GRAPHQL_URL = "https://data.rcsb.org/graphql"
+AFDB_API_TEMPLATE = "https://alphafold.ebi.ac.uk/api/prediction/{uniprot_id}"
+
+
+def load_json(path: Path, default):
+    if not path.exists():
+        return default
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def dump_json(path: Path, payload) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def retries_session() -> requests.Session:
+    session = requests.Session()
+    session.headers.update({"User-Agent": "hrm-afdb-reference-downloader/1.0"})
+    return session
+
+
+def request_with_retries(session: requests.Session, method: str, url: str, *, json_payload=None, timeout=120, tries=4):
+    last_error = None
+    for attempt in range(1, tries + 1):
+        try:
+            if method == "GET":
+                response = session.get(url, timeout=timeout)
+            elif method == "POST":
+                response = session.post(url, json=json_payload, timeout=timeout)
+            else:
+                raise ValueError(method)
+            response.raise_for_status()
+            return response
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            if attempt == tries:
+                raise
+            time.sleep(min(30, 2 * attempt))
+    raise last_error  # pragma: no cover
+
+
+def file_exists_nonempty(path: Path) -> bool:
+    return path.exists() and path.stat().st_size > 0
+
+
+def download_file(session: requests.Session, url: str, destination: Path, tries=4) -> Dict[str, object]:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if file_exists_nonempty(destination):
+        return {"path": str(destination), "status": "already_exists", "url": url}
+
+    tmp = destination.with_suffix(destination.suffix + ".part")
+    for attempt in range(1, tries + 1):
+        try:
+            with session.get(url, stream=True, timeout=180) as response:
+                response.raise_for_status()
+                with tmp.open("wb") as handle:
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            handle.write(chunk)
+            tmp.replace(destination)
+            return {"path": str(destination), "status": "downloaded", "url": url}
+        except Exception as exc:  # noqa: BLE001
+            if tmp.exists():
+                tmp.unlink()
+            if attempt == tries:
+                return {"path": str(destination), "status": "failed", "url": url, "error": str(exc)}
+            time.sleep(min(30, 2 * attempt))
+    return {"path": str(destination), "status": "failed", "url": url, "error": "unknown"}  # pragma: no cover
+
+
+def rcsb_query_for_uniprots(session: requests.Session, pdb_id: str) -> Dict[str, object]:
+    query = """
+    query($id:String!){
+      entry(entry_id:$id){
+        polymer_entities{
+          rcsb_id
+          entity_poly{rcsb_entity_polymer_type}
+          uniprots{rcsb_id}
+          rcsb_polymer_entity_container_identifiers{
+            asym_ids
+            auth_asym_ids
+            uniprot_ids
+          }
+        }
+      }
+    }
+    """
+    response = request_with_retries(
+        session,
+        "POST",
+        RCSB_GRAPHQL_URL,
+        json_payload={"query": query, "variables": {"id": pdb_id.upper()}},
+        timeout=120,
+    )
+    return response.json()
+
+
+def extract_protein_uniprots(rcsb_payload: Dict[str, object]) -> List[Dict[str, object]]:
+    entry = (rcsb_payload.get("data") or {}).get("entry") or {}
+    entities = entry.get("polymer_entities") or []
+    collected = []
+    seen = set()
+    for entity in entities:
+        entity_poly = entity.get("entity_poly") or {}
+        if entity_poly.get("rcsb_entity_polymer_type") != "Protein":
+            continue
+        uniprots = entity.get("uniprots") or []
+        identifiers = entity.get("rcsb_polymer_entity_container_identifiers") or {}
+        for item in uniprots:
+            uid = item.get("rcsb_id")
+            if not uid or uid in seen:
+                continue
+            seen.add(uid)
+            collected.append(
+                {
+                    "uniprot_id": uid,
+                    "entity_id": entity.get("rcsb_id"),
+                    "asym_ids": identifiers.get("asym_ids") or [],
+                    "auth_asym_ids": identifiers.get("auth_asym_ids") or [],
+                }
+            )
+    return collected
+
+
+def afdb_prediction(session: requests.Session, uniprot_id: str) -> List[Dict[str, object]]:
+    response = request_with_retries(session, "GET", AFDB_API_TEMPLATE.format(uniprot_id=uniprot_id), timeout=120)
+    payload = response.json()
+    if not isinstance(payload, list):
+        return []
+    return payload
+
+
+def choose_prediction(predictions: List[Dict[str, object]]) -> Optional[Dict[str, object]]:
+    if not predictions:
+        return None
+    return sorted(
+        predictions,
+        key=lambda item: (item.get("latestVersion") or 0, item.get("modelCreatedDate") or ""),
+        reverse=True,
+    )[0]
+
+
+def sample_dirs_from_roots(roots: Iterable[Path]) -> List[Path]:
+    found = []
+    for root in roots:
+        if not root.exists():
+            continue
+        for sample_dir in sorted(root.glob("*/EMD_*__PDB_*")):
+            if sample_dir.is_dir():
+                found.append(sample_dir)
+    return found
+
+
+def infer_pdb_id(sample_dir: Path) -> str:
+    manifest_path = sample_dir / "meta" / "sample_manifest.json"
+    if manifest_path.exists():
+        payload = load_json(manifest_path, {})
+        pdb_id = payload.get("pdb_id")
+        if pdb_id:
+            return str(pdb_id).lower()
+    return sample_dir.name.split("__PDB_")[-1].lower()
+
+
+def process_sample(
+    session: requests.Session,
+    sample_dir: Path,
+    cache_dir: Path,
+    overwrite: bool = False,
+) -> Dict[str, object]:
+    sample_id = sample_dir.name
+    afdb_dir = sample_dir / "afdb"
+    afdb_dir.mkdir(parents=True, exist_ok=True)
+    sample_report_path = afdb_dir / "download_report.json"
+    if sample_report_path.exists() and not overwrite:
+        report = load_json(sample_report_path, {})
+        if report.get("status") == "complete":
+            return report
+
+    pdb_id = infer_pdb_id(sample_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    rcsb_cache_path = cache_dir / f"rcsb_{pdb_id}.json"
+    if rcsb_cache_path.exists():
+        rcsb_payload = load_json(rcsb_cache_path, {})
+    else:
+        rcsb_payload = rcsb_query_for_uniprots(session, pdb_id)
+        dump_json(rcsb_cache_path, rcsb_payload)
+
+    protein_entities = extract_protein_uniprots(rcsb_payload)
+    candidates = []
+    failures = []
+
+    for entity in protein_entities:
+        uid = entity["uniprot_id"]
+        afdb_api_cache = cache_dir / f"afdb_{uid}.json"
+        if afdb_api_cache.exists():
+            predictions = load_json(afdb_api_cache, [])
+        else:
+            predictions = afdb_prediction(session, uid)
+            dump_json(afdb_api_cache, predictions)
+
+        chosen = choose_prediction(predictions)
+        if not chosen:
+            failures.append({"uniprot_id": uid, "error": "no_afdb_prediction"})
+            continue
+
+        uid_dir = afdb_dir / uid
+        uid_dir.mkdir(parents=True, exist_ok=True)
+
+        downloads = {}
+        for key, filename_key in (
+            ("pdbUrl", "pdb_path"),
+            ("cifUrl", "cif_path"),
+            ("paeDocUrl", "pae_json_path"),
+        ):
+            url = chosen.get(key)
+            if not url:
+                continue
+            destination = uid_dir / Path(url).name
+            result = download_file(session, url, destination)
+            downloads[filename_key] = result
+
+        metadata_path = uid_dir / "afdb_prediction.json"
+        dump_json(metadata_path, chosen)
+        candidate = {
+            "uniprot_id": uid,
+            "entity_id": entity.get("entity_id"),
+            "asym_ids": entity.get("asym_ids"),
+            "auth_asym_ids": entity.get("auth_asym_ids"),
+            "model_entity_id": chosen.get("modelEntityId"),
+            "tool_used": chosen.get("toolUsed"),
+            "global_metric_value": chosen.get("globalMetricValue"),
+            "metadata_path": str(metadata_path),
+            **downloads,
+        }
+        candidates.append(candidate)
+
+    preferred = None
+    if len(candidates) == 1:
+        preferred = candidates[0]
+        for source_key, alias_name in (
+            ("pdb_path", "preferred_reference.pdb"),
+            ("cif_path", "preferred_reference.cif"),
+            ("pae_json_path", "preferred_reference_pae.json"),
+        ):
+            result = preferred.get(source_key) or {}
+            path = result.get("path")
+            if path and Path(path).exists():
+                shutil.copy2(path, afdb_dir / alias_name)
+
+    report = {
+        "sample_id": sample_id,
+        "pdb_id": pdb_id.upper(),
+        "status": "complete" if candidates else "no_reference",
+        "protein_entities": protein_entities,
+        "candidate_count": len(candidates),
+        "candidates": candidates,
+        "preferred_reference": {
+            "pdb_path": str(afdb_dir / "preferred_reference.pdb"),
+            "cif_path": str(afdb_dir / "preferred_reference.cif"),
+            "pae_json_path": str(afdb_dir / "preferred_reference_pae.json"),
+        }
+        if preferred
+        else None,
+        "failures": failures,
+    }
+    dump_json(afdb_dir / "afdb_manifest.json", report)
+    dump_json(sample_report_path, report)
+    return report
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Attach AlphaFold Database references to downloaded cryo-EM samples.")
+    parser.add_argument("--dataset-root", help="Dataset root containing train_dev/test/unused_completed.")
+    parser.add_argument("--sample-dir", action="append", default=[], help="Explicit sample directory to process.")
+    parser.add_argument("--cache-dir", required=True, help="Cache directory for RCSB and AFDB API responses.")
+    parser.add_argument("--summary-path", required=True, help="Where to write the run summary JSON.")
+    parser.add_argument("--overwrite", action="store_true", help="Rebuild sample reports even if complete.")
+    args = parser.parse_args()
+
+    roots = []
+    if args.dataset_root:
+        base = Path(args.dataset_root)
+        roots.extend(
+            [
+                base / "train_dev",
+                base / "test",
+                base / "unused_completed",
+            ]
+        )
+    sample_dirs = sample_dirs_from_roots(roots)
+    sample_dirs.extend(Path(item).resolve() for item in args.sample_dir)
+
+    unique_sample_dirs = []
+    seen = set()
+    for path in sample_dirs:
+        key = str(path.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        unique_sample_dirs.append(path.resolve())
+
+    session = retries_session()
+    cache_dir = Path(args.cache_dir).resolve()
+    reports = []
+    for sample_dir in unique_sample_dirs:
+        try:
+            report = process_sample(session, sample_dir, cache_dir, overwrite=args.overwrite)
+            reports.append(report)
+            print(
+                f"[ok] {sample_dir.name}: status={report['status']} candidates={report['candidate_count']}",
+                flush=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            reports.append(
+                {
+                    "sample_id": sample_dir.name,
+                    "status": "failed",
+                    "candidate_count": 0,
+                    "error": str(exc),
+                }
+            )
+            print(f"[failed] {sample_dir.name}: {exc}", flush=True)
+
+    summary = {
+        "processed_count": len(reports),
+        "complete_count": sum(1 for item in reports if item.get("status") == "complete"),
+        "no_reference_count": sum(1 for item in reports if item.get("status") == "no_reference"),
+        "failed_count": sum(1 for item in reports if item.get("status") == "failed"),
+        "reports": reports,
+    }
+    dump_json(Path(args.summary_path).resolve(), summary)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

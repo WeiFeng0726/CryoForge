@@ -1,0 +1,206 @@
+"""Bind original ModelAngelo fragments to legacy chain slots without moving atoms."""
+from collections import Counter, defaultdict
+import csv
+import math
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+
+import gemmi
+
+from chain_probe import CASES, chain_data
+from prepare_historical import AF, INPUTS, PY, ROOT, checked, read, save, sha, stage_link, verify_mapping
+
+# Names denote runtime slots, not a fit to deposited coordinate chains.
+PLAN = {
+    '21FS': {'A': ['Aa'], 'B': ['Ba'], 'C': ['Ab'], 'D': ['Bb']},
+    '9TLF': {'A': ['Aa', 'Ae'], 'B': ['Ab'], 'C': ['Ac'], 'D': ['Ad']},
+    '11PH': {'A': ['Aa', 'Ab', 'Ac', 'Ad', 'Ae'], 'B': ['Ca', 'Cb', 'Cc', 'Cd'], 'C': ['Ba']},
+    '10BZ': {'A': ['Ab', 'Aa'], 'B': ['Ad', 'Ac']},
+}
+UNRESOLVED = {'11PH': {'Bb', 'Bc'}}
+FIELDS = ['source_chain','source_segment','source_residue','target_chain','target_residue',
+          'alignment_identity','source_coverage','assignment']
+
+
+def atom(r, name):
+    a = r.find_atom(name, '*')
+    if not a:
+        raise ValueError(f'Missing {name} for mapping junction {r.seqid}')
+    return a.pos
+
+
+def distance(a, b):
+    return (a-b).length()
+
+
+def overlap_owner(by_chain):
+    # At the one overlapping terminal residue, retain the better-supported join
+    # in the chain and preserve the competing residue as an unassigned alias.
+    a, b = by_chain['Aa'], by_chain['Ae']
+    gaps = { 'Aa': distance(atom(a[259], 'C'), atom(b[260], 'N')),
+             'Ae': distance(atom(a[258], 'C'), atom(b[259], 'N')) }
+    ranks = sorted(gaps, key=lambda k: abs(gaps[k]-1.33))
+    if abs(gaps[ranks[1]]-1.33) - abs(gaps[ranks[0]]-1.33) <= .5 or gaps[ranks[0]] > 4.0:
+        raise ValueError(f'No separable model-only overlap junction: {gaps}')
+    return ranks[0], gaps
+
+
+def atom_keys(r):
+    result = {(a.name.strip(), str(a.altloc), a.element.name): a for a in r}
+    if len(result) != len(r):
+        raise ValueError(f'Nonunique source atom ID: {r.seqid}')
+    return result
+
+
+def write_model(pdb, structure, entities, groups, folder):
+    layout = PLAN[pdb]
+    source = {c.name: {r.seqid.num: r for r in c} for c in structure[0]}
+    catalog = {alias: seq for alias, _, seq in entities}
+    if set(layout) != set(catalog):
+        raise ValueError('Runtime slots differ from exact construct catalog')
+    chain_seq = {n:s for s,c in groups.items() for n,_,_ in c}
+    assigned = [n for names in layout.values() for n in names]
+    if len(assigned) != len(set(assigned)) or set(source)-set(assigned) != UNRESOLVED.get(pdb,set()):
+        raise ValueError('Source fragments differ from reviewed mapping plan')
+    for alias, names in layout.items():
+        if any(chain_seq[n] != catalog[alias] for n in names):
+            raise ValueError(f'Inconsistent sequence for {alias}')
+
+    by_target = defaultdict(dict)
+    unassigned = defaultdict(dict)
+    notes = {}
+    if pdb == '9TLF':
+        if source['Aa'].keys() & source['Ae'].keys() != {259}:
+            raise ValueError('Overlap no longer matches the audited source')
+        owner, distances = overlap_owner(source)
+        notes['overlap259'] = dict(owner=owner, alternate_cn_A=distances)
+    if pdb == '10BZ':
+        join = lambda a,b: distance(atom(source[a][max(source[a])], 'CA'), atom(source[b][min(source[b])], 'CA'))
+        chosen = [join('Ab','Aa'),join('Ad','Ac')]
+        alternative = [join('Ab','Ac'),join('Ad','Aa')]
+        if not max(chosen) < min(alternative):
+            raise ValueError('Model-only long-gap copy pairing is not separable')
+        notes['long_gap_pairing'] = dict(chosen_CA_A=chosen, alternate_CA_A=alternative)
+    for alias, fragments in layout.items():
+        for name in fragments:
+            for i, r in source[name].items():
+                if pdb == '9TLF' and alias == 'A' and i == 259 and name != owner:
+                    unassigned[name][i] = r
+                elif i in by_target[alias]:
+                    raise ValueError(f'Competing model residues for {alias}:{i}')
+                else:
+                    by_target[alias][i] = (name,r)
+    for name in sorted(UNRESOLVED.get(pdb,set())):
+        unassigned[name].update(source[name])
+    aliases = iter(c for c in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789' if c not in layout)
+    for name, residues in unassigned.items():
+        last = None
+        for i,r in sorted(residues.items()):
+            if last is None or i != last+1:
+                alias = next(aliases)
+            by_target[alias][i] = (name,r)
+            last = i
+
+    out = gemmi.Structure()
+    out.name, out.cell, out.spacegroup_hm = pdb, structure.cell, structure.spacegroup_hm
+    model = gemmi.Model('1')
+    for alias, rows in sorted(by_target.items()):
+        chain = gemmi.Chain(alias)
+        for _,(_,r) in sorted(rows.items()):
+            chain.add_residue(r.clone())
+        model.add_chain(chain)
+    out.add_model(model)
+    model_path = folder/'modelangelo_init_runtime_canonical.pdb'
+    out.write_pdb(str(model_path))
+    roundtrip = gemmi.read_structure(str(model_path))
+    seen = {(c.name,r.seqid.num):r for c in roundtrip[0] for r in c}
+    source_keys = Counter((c,i) for c,rs in source.items() for i in rs)
+    mapped_keys = Counter((c,i) for rows in by_target.values() for i,(c,_) in rows.items())
+    if source_keys != mapped_keys or len(seen) != len(source_keys):
+        raise ValueError('Input coordinate/residue coverage changed')
+    max_coord_error = 0.
+    atom_total = 0
+    mapping = folder/'modelangelo_chain_mapping.tsv'
+    with mapping.open('x', newline='') as f:
+        w = csv.DictWriter(f, delimiter='\t', fieldnames=FIELDS)
+        w.writeheader()
+        for alias, rows in sorted(by_target.items()):
+            for i,(orig,r) in sorted(rows.items()):
+                post = seen[alias,i]
+                before, after = atom_keys(r), atom_keys(post)
+                if r.name != post.name or before.keys() != after.keys():
+                    raise ValueError(f'Residue/atom identity changed for {orig}:{i}')
+                for k,a in before.items():
+                    b = after[k]
+                    delta = max(abs(getattr(a.pos,x)-getattr(b.pos,x)) for x in ('x','y','z'))
+                    if delta > .00051 or abs(a.occ-b.occ) > .0051 or abs(a.b_iso-b.b_iso) > .0051:
+                        raise ValueError(f'Beyond PDB precision at {orig}:{i}:{k[0]}')
+                    max_coord_error = max(max_coord_error,delta)
+                    atom_total += 1
+                bound = alias in layout
+                w.writerow(dict(source_chain=orig, source_segment=orig if bound else 'unmapped_or_overlap',
+                     source_residue=i, target_chain=alias, target_residue=i, alignment_identity=1 if bound else '',
+                     source_coverage=1 if bound else '', assignment='bound_construct' if bound else 'unresolved_no_sequence'))
+    verify_mapping(mapping,catalog)
+    # No empty sequence declaration: ambiguous input fragments are not proof of overbuild.
+    runtime_fasta = folder/'runtime_chain_sequences.fasta'
+    runtime_fasta.write_text(''.join(f'>construct|chain_{c}|residues_1_{len(s)}\n{s}\n'
+                                    for c,s in sorted(catalog.items())), encoding='ascii')
+    return model_path, runtime_fasta, dict(atoms=atom_total, residues=len(source_keys),
+        max_coordinate_axis_delta_A=max_coord_error, groups=layout,
+        unassigned={c:len(rows) for c,rows in by_target.items() if c not in layout}, mapping_evidence=notes)
+
+
+def prepare(index):
+    if not os.getenv('SLURM_JOB_ID') or not socket.gethostname().startswith('cnode'):
+        raise RuntimeError('Requires allocated cnode CPU')
+    pdb = CASES[index]
+    sample, = (ROOT/'samples').glob('*__PDB_' + pdb.lower())
+    try:
+        lock = read(ROOT/'SOURCE_LOCK.json')
+        for p,d in lock['input_code'].items():
+            checked(p,d)
+        for p,d in lock['scripts'].items():
+            checked(ROOT/p,d)
+        model, structure, entities, groups = chain_data(pdb)
+        source = INPUTS/'inputs'/pdb
+        init = read(INPUTS/'initializers'/pdb/'READY.json')
+        receipt = read(checked(source/'READY.json',init['input_receipt_sha256']))
+        if receipt['status'] != 'ready' or init['status'] != 'ready':
+            raise ValueError('Original initial-model/map inputs not released')
+        folder = sample/'runtime_inputs'
+        folder.mkdir()
+        mapped, fasta, report = write_model(pdb,structure,entities,groups,folder)
+        save(sample/'CHAIN_MAPPING.json',dict(report, initial_sha256=sha(model),
+             runtime_sha256=sha(mapped), no_deposited_coordinates=True, coordinate_actions=0))
+        maps = {}
+        for role, name in (('full',f"emd_{receipt['emd']}.map"),
+             ('half1',f"emd_{receipt['emd']}_half_map_1.map"),('half2',f"emd_{receipt['emd']}_half_map_2.map")):
+            p = receipt['maps'][role]
+            maps[role] = receipt['hashes'][p]
+            stage_link(checked(p,maps[role]),folder/name)
+        if maps['half1'] == maps['half2']:
+            raise ValueError('Identical half maps')
+        subprocess.run([PY,str(AF),'--sample-dir',str(sample),'--cache-dir',str(sample/'afdb_cache'),
+             '--summary-path',str(sample/'afdb_download.json'),'--overwrite'],cwd=sample,check=True)
+        sys.path.insert(0,str(ROOT/'scripts'))
+        from prepare_runtime_assets import place_af_priors
+        prior = place_af_priors(sample/'afdb',mapped,[(a,f'construct_{e}',s) for a,e,s in entities],
+            folder/'af_composite_init_placed.pdb',folder/'af_composite_residue_alignment.tsv')
+        if not prior['placed_chain_count']:
+            raise ValueError('No placeable historical AFDB prior')
+        save(folder/'runtime_assets_summary.json',dict(runtime_gold_used=False, source_model=str(model),
+              canonical_model=str(mapped), runtime_fasta=str(fasta), map_sha256=maps, af_prior=prior,
+              chain_mapping=report))
+        save(sample/'PREPARATION_R2.json',dict(status='ready',pdb=pdb,af_chains=prior['placed_chain_count'],
+             map_sha256=maps, coordinate_actions=0))
+    except Exception as e:
+        save(sample/'PREPARATION_R2.json',dict(status='technical_hold',pdb=pdb,reason=str(e),coordinate_actions=0))
+        raise
+
+
+if __name__ == '__main__':
+    prepare(int(sys.argv[1]))

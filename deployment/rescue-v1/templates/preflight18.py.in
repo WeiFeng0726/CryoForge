@@ -1,0 +1,72 @@
+"""Bind construct identities and prepare the original runtime QC inputs."""
+import sys
+
+import gemmi
+import subprocess
+
+import copy_map_input
+from prepare_historical import AF, PY, ROOT, catalog, checked, read, save, sha, stage_link
+
+
+def numbered_groups(structure, entities):
+    if len(structure)!=1:
+        raise ValueError('Expected a single ModelAngelo coordinate model')
+    groups={s:[] for _,_,s in entities}
+    if len(groups)!=len(entities):
+        raise ValueError('Ambiguous construct copies')
+    seen=set()
+    for chain in structure[0]:
+        if chain.name in seen:
+            raise ValueError('Repeated ModelAngelo chain identity: '+chain.name)
+        seen.add(chain.name)
+        residues={}
+        for r in chain:
+            aa=gemmi.find_tabulated_residue(r.name)
+            i=r.seqid.num
+            if not aa.is_amino_acid() or not i or r.seqid.icode.strip() or i in residues:
+                raise ValueError(f'Unsupported source residue identity {chain.name}:{r.seqid}')
+            residues[i]=aa.one_letter_code.upper()
+        matches=[s for s in groups if residues and all(1<=i<=len(s) and s[i-1]==a for i,a in residues.items())]
+        if len(matches)!=1:
+            raise ValueError('No unique exact numbered construct match: '+chain.name)
+        groups[matches[0]].append((chain.name,residues,{}))
+    if not all(groups.values()):
+        raise ValueError('Expected construct has no mapped ModelAngelo fragment')
+    return groups
+
+
+def run(case, sample):
+    pdb,emd=case['pdb'],case['emd']
+    source=ROOT/'inputs'/pdb
+    init=read(ROOT/'initializers'/pdb/'READY.json')
+    receipt=read(checked(source/'READY.json',init['input_receipt_sha256']))
+    if receipt['status']!='ready' or init['status']!='ready' or receipt['runtime_gold_used']:
+        raise ValueError('Map/model inputs did not pass preflight')
+    model=checked(init['model'],init['model_sha256'])
+    for p in sorted(source.glob('ENTITY_*.json')):
+        checked(p,receipt['hashes'][str(p)])
+    entities=catalog(source)
+    structure=gemmi.read_structure(str(model))
+    groups=numbered_groups(structure,entities)
+    copy_map_input.PLAN[pdb]={a:[row[0] for row in groups[s]] for a,_,s in entities}
+    folder=sample/'runtime_inputs'
+    folder.mkdir()
+    mapped,fasta,report=copy_map_input.write_model(pdb,structure,entities,groups,folder)
+    files=[mapped,fasta]
+    for role,suffix in (('full',''),('half1','_half_map_1'),('half2','_half_map_2')):
+        path=receipt['maps'][role]
+        target=folder/f'emd_{emd}{suffix}.map'
+        stage_link(checked(path,receipt['hashes'][path]),target)
+    subprocess.run([PY,str(AF),'--sample-dir',str(sample),'--cache-dir',str(sample/'afdb_cache'),
+         '--summary-path',str(sample/'afdb_download.json'),'--overwrite'],cwd=sample,check=True)
+    sys.path.insert(0,str(ROOT/'scripts'))
+    from prepare_runtime_assets import place_af_priors
+    af=folder/'af_composite_init_placed.pdb'
+    alignment=folder/'af_composite_residue_alignment.tsv'
+    prior=place_af_priors(sample/'afdb',mapped,[(a,f'construct_{e}',s) for a,e,s in entities],af,alignment)
+    if not prior['placed_chain_count']:
+        raise ValueError('No placeable AFDB prior required by archived initial QC')
+    files.extend((af,alignment,folder/'modelangelo_chain_mapping.tsv'))
+    save(sample/'PREPARATION.json',dict(status='ready',pdb=pdb,chain_mapping=report,af_prior=prior,
+         input_receipt_sha256=init['input_receipt_sha256'],runtime_sha256={str(p):sha(p) for p in files},
+         runtime_gold_used=False,coordinate_actions=0))

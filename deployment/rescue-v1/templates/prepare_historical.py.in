@@ -1,0 +1,168 @@
+"""Stage original inputs for the historical complex-case protocol, fail closed."""
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT.parent
+OLD = DATA / 'complex_hotspot_case_study_cryoforge_v1_20260803'
+FRESH = DATA / 'cryoforge_fresh6_frozen_v1_20261112'
+INPUTS = DATA / 'cryoforge_fresh6_frozen_v7_20261112'
+PY = '@TOOLS_HOME@/.conda/envs/mapagent/bin/python'
+AF = Path('@TOOLS_HOME@/map_agent_suite/initial_model/afdb_reference_downloader.py')
+
+
+def read(p):
+    return json.loads(p.read_text())
+
+
+def save(p, x):
+    t = p.with_suffix('.partial')
+    t.write_text(json.dumps(x, indent=2) + '\n')
+    t.replace(p)
+
+
+def sha(p):
+    h = hashlib.sha256()
+    with p.open('rb') as f:
+        for b in iter(lambda: f.read(8 << 20), b''):
+            h.update(b)
+    return h.hexdigest()
+
+
+def checked(path, digest):
+    p = Path(path)
+    if sha(p) != digest:
+        raise ValueError(f'Input SHA-256 mismatch: {p}')
+    return p
+
+
+def stage_link(source, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not source.is_file():
+        raise ValueError(f'No input: {source}')
+    if target.is_symlink() and target.resolve() == source.resolve():
+        return
+    target.symlink_to(source)
+
+
+def catalog(folder):
+    rows = []
+    for source in sorted(folder.glob('ENTITY_*.json')):
+        d = read(source)
+        p = d['entity_poly']
+        if p['type'] != 'polypeptide(L)':
+            continue
+        ids = d['rcsb_polymer_entity_container_identifiers']
+        seq = ''.join(p['pdbx_seq_one_letter_code_can'].split())
+        if not re.fullmatch('[A-Z]+', seq):
+            raise ValueError(f'Unsupported construct sequence syntax: {source}')
+        for chain in ids['auth_asym_ids']:
+            if not re.fullmatch('[A-Za-z0-9]', chain):
+                raise ValueError(f'Historical canonicalizer cannot represent author chain {chain!r}')
+            rows.append((chain, ids['entity_id'], seq))
+    if not rows or len(set(r[0] for r in rows)) != len(rows):
+        raise ValueError('Missing or ambiguous author-chain inventory')
+    return rows
+
+
+def verify_mapping(path, expected):
+    with path.open(newline='') as f:
+        mapped = list(csv.DictReader(f, delimiter='\t'))
+    targets = [(r['target_chain'], int(r['target_residue'])) for r in mapped
+               if r['source_segment'] != 'unmapped_or_overlap']
+    if len(set(targets)) != len(targets):
+        raise ValueError('Historical mapper assigned competing source residues to the same chain position')
+    placed = {k for k, _ in targets}
+    missing = sorted(set(expected) - placed)
+    if missing:
+        raise ValueError(f'Historical mapper left expected protein copies unmapped: {missing}')
+
+
+def prepare(index, retry=False):
+    if not os.getenv('SLURM_JOB_ID') or not socket.gethostname().startswith('cnode'):
+        raise RuntimeError('Requires allocated cnode CPU')
+    freeze = read(ROOT / 'SOURCE_LOCK.json')
+    for key, digest in freeze['input_code'].items():
+        checked(key, digest)
+    for key, digest in freeze['scripts'].items():
+        checked(ROOT / key, digest)
+    with (ROOT / 'case_manifest.tsv').open(newline='') as f:
+        case = list(csv.DictReader(f, delimiter='\t'))[index]
+    pdb, emd = case['pdb_id'], case['emd_id']
+    base = FRESH if pdb == '9X9Y' else INPUTS
+    source = base / 'inputs' / pdb
+    init = read(base / 'initializers' / pdb / 'READY.json')
+    asset_receipt = checked(source / 'READY.json', init['input_receipt_sha256'])
+    assets = read(asset_receipt)
+    if assets['status'] != 'ready' or init['status'] != 'ready':
+        raise ValueError('Input not released')
+    initial = checked(init['model'], init['model_sha256'])
+    sample = ROOT / 'samples' / case['sample_id']
+    sample.mkdir(parents=True, exist_ok=retry)
+    status = sample / ('PREPARATION_R2.json' if retry else 'PREPARATION.json')
+    if retry:
+        old = read(sample / 'PREPARATION.json')
+        if old.get('coordinate_actions') != 0 or not old.get('reason', '').startswith('invalid literal for int()'):
+            raise ValueError('Not a retry of the audit-table parser failure')
+    if status.exists():
+        raise ValueError('This preparation attempt already has a receipt')
+    try:
+        rows = catalog(source)
+        if len(rows) != int(case['expected_chain_count']):
+            raise ValueError('Chain manifest/catalog mismatch')
+        stage_link(initial, sample / 'results/modelangelo_with_sequence/backend_output/backend_output.cif')
+        files = {}
+        for role, name in (('full', f'emd_{emd}.map'), ('half1', f'emd_{emd}_half_map_1.map'),
+                           ('half2', f'emd_{emd}_half_map_2.map')):
+            path = assets['maps'][role]
+            digest = assets['hashes'][path]
+            stage_link(checked(path, digest), sample / 'runtime_inputs' / name)
+            files[role] = digest
+        if files['half1'] == files['half2']:
+            raise ValueError('Identical half maps')
+        rcsb = sample / 'rcsb'
+        rcsb.mkdir(exist_ok=retry)
+        fasta = rcsb / f'{pdb.lower()}_protein.fasta'
+        content = ''.join(f'>{pdb}_{entity}|Chain {chain}|construct\n{seq}\n' for chain, entity, seq in rows)
+        if retry:
+            if fasta.read_text(encoding='ascii') != content:
+                raise ValueError('Previously staged construct catalog changed')
+        else:
+            fasta.write_text(content, encoding='ascii')
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        from prepare_runtime_assets import canonicalize_model, model_to_pdb, parse_fasta
+        preflight = sample / 'mapping_preflight'
+        raw = preflight / 'raw.pdb'
+        mapping = preflight / 'mapping.tsv'
+        if not retry:
+            preflight.mkdir()
+            model_to_pdb(initial, raw)
+            canonicalize_model(raw, parse_fasta(fasta), preflight / 'canonical.pdb',
+                               preflight / 'runtime.fasta', mapping)
+        verify_mapping(mapping, [r[0] for r in rows])
+        subprocess.run([PY, str(AF), '--sample-dir', str(sample), '--cache-dir',
+                        str(sample / 'afdb_cache'), '--summary-path', str(sample / 'afdb_download.json'),
+                        '--overwrite'], cwd=sample, check=True)
+        subprocess.run(['bash', str(ROOT / 'slurm/phase03_prepare_runtime_assets.sbatch')],
+                       cwd=sample, check=True)
+        summary = read(sample / 'runtime_inputs/runtime_assets_summary.json')
+        verify_mapping(sample / 'runtime_inputs/modelangelo_chain_mapping.tsv', [r[0] for r in rows])
+        if not summary['af_prior']['placed_chain_count']:
+            raise ValueError('No placeable historical AFDB prior; no fallback to the September protocol')
+        save(status, dict(pdb=pdb, status='ready', init_sha256=init['model_sha256'],
+                          map_sha256=files, mapped_chains=len(rows),
+                          af_chains=summary['af_prior']['placed_chain_count'], coordinate_actions=0))
+    except Exception as exc:
+        save(status, dict(pdb=pdb, status='technical_hold', reason=str(exc), coordinate_actions=0))
+        raise
+
+
+if __name__ == '__main__':
+    prepare(int(sys.argv[1]), retry='--resume-mapping-review' in sys.argv[2:])

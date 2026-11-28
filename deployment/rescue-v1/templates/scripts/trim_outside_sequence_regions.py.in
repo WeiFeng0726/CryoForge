@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+from pathlib import Path
+
+import gemmi
+
+
+def read_tsv(path: Path) -> list[dict[str, str]]:
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        return list(csv.DictReader(handle, delimiter="\t"))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Trim sequence-out-of-scope, map-unsupported residues.")
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--regions", type=Path, required=True)
+    parser.add_argument("--output-model", type=Path, required=True)
+    parser.add_argument("--events-tsv", type=Path, required=True)
+    args = parser.parse_args()
+
+    targets: set[tuple[str, int]] = set()
+    source_rows: list[dict[str, str]] = []
+    for row in read_tsv(args.regions):
+        if row.get("runtime_phenotype") != "overbuilt_outside_sequence":
+            continue
+        if row.get("map_support_class") not in {
+            "full_map_unsupported",
+            "full_and_half_map_unsupported",
+        }:
+            continue
+        chain = row["chain_id"]
+        start = int(float(row["start_residue"]))
+        end = int(float(row["end_residue"]))
+        targets.update((chain, value) for value in range(start, end + 1))
+        source_rows.append(row)
+
+    structure = gemmi.read_structure(str(args.model))
+    removed: list[tuple[str, int, str, int]] = []
+    for model in structure:
+        for chain in model:
+            for position in range(len(chain) - 1, -1, -1):
+                residue = chain[position]
+                key = (chain.name, residue.seqid.num)
+                if key not in targets:
+                    continue
+                removed.append((chain.name, residue.seqid.num, residue.name, len(residue)))
+                del chain[position]
+
+    args.output_model.parent.mkdir(parents=True, exist_ok=True)
+    structure.write_pdb(str(args.output_model))
+    events = [
+        {
+            "action": "TRIM_UNSUPPORTED_RESIDUES",
+            "chain_id": chain,
+            "residue_index": index,
+            "residue_name": name,
+            "removed_atom_count": atom_count,
+            "execution_status": "completed",
+            "runtime_gold_used": "false",
+            "runtime_human_model_used": "false",
+        }
+        for chain, index, name, atom_count in removed
+    ]
+    columns = list(events[0]) if events else [
+        "action",
+        "chain_id",
+        "residue_index",
+        "execution_status",
+    ]
+    args.events_tsv.parent.mkdir(parents=True, exist_ok=True)
+    with args.events_tsv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t")
+        writer.writeheader()
+        writer.writerows(events)
+    print(
+        json.dumps(
+            {
+                "requested_target_count": len(targets),
+                "removed_residue_count": len(removed),
+                "removed_atom_count": sum(row[3] for row in removed),
+                "source_region_count": len(source_rows),
+                "output_model": str(args.output_model),
+                "runtime_gold_used": False,
+                "runtime_human_model_used": False,
+            },
+            indent=2,
+        )
+    )
+    return 0 if len(removed) == len(targets) else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

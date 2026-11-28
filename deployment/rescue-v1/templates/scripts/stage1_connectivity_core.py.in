@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Shared gold-free connectivity utilities for Stage1 repair and QC."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any, Iterable
+
+import gemmi  # type: ignore
+
+
+BACKBONE_NAMES = {"N", "CA", "C", "O"}
+
+
+def load_structure(path: Path) -> gemmi.Structure:
+    structure = gemmi.read_structure(str(path))
+    if len(structure) == 0:
+        raise ValueError(f"No coordinate model in {path}")
+    return structure
+
+
+def atom(residue: gemmi.Residue, name: str) -> gemmi.Atom | None:
+    for candidate in residue:
+        if candidate.name.strip() == name:
+            return candidate
+    return None
+
+
+def distance(left: gemmi.Atom | None, right: gemmi.Atom | None) -> float | None:
+    if left is None or right is None:
+        return None
+    return float(left.pos.dist(right.pos))
+
+
+def polymer_residues(chain: gemmi.Chain) -> list[gemmi.Residue]:
+    rows: list[gemmi.Residue] = []
+    seen: set[tuple[int, str]] = set()
+    for residue in chain:
+        if residue.seqid.num is None:
+            continue
+        key = (int(residue.seqid.num), str(residue.seqid.icode))
+        if key in seen or not all(atom(residue, name) is not None for name in ("N", "CA", "C")):
+            continue
+        rows.append(residue)
+        seen.add(key)
+    rows.sort(key=lambda item: (int(item.seqid.num), str(item.seqid.icode)))
+    return rows
+
+
+def scan_connectivity_events(
+    model_path: Path,
+    *,
+    cn_upper: float = 1.80,
+    ca_upper: float = 4.80,
+    max_local_gap: int | None = None,
+) -> list[dict[str, Any]]:
+    """Return numbering gaps and abnormal consecutive-residue peptide links."""
+    structure = load_structure(model_path)
+    events: list[dict[str, Any]] = []
+    for model in structure:
+        for chain in model:
+            residues = polymer_residues(chain)
+            for left, right in zip(residues, residues[1:]):
+                left_num = int(left.seqid.num)
+                right_num = int(right.seqid.num)
+                if right_num <= left_num:
+                    continue
+                cn = distance(atom(left, "C"), atom(right, "N"))
+                ca = distance(atom(left, "CA"), atom(right, "CA"))
+                if right_num > left_num + 1:
+                    missing_count = right_num - left_num - 1
+                    if max_local_gap is None or missing_count <= max_local_gap:
+                        events.append(
+                            {
+                                "event_type": "NUMBERING_GAP",
+                                "chain_id": chain.name,
+                                "left_residue": left_num,
+                                "right_residue": right_num,
+                                "missing_residue_count": missing_count,
+                                "missing_residues": ",".join(str(value) for value in range(left_num + 1, right_num)),
+                                "cn_distance": cn,
+                                "ca_distance": ca,
+                            }
+                        )
+                    continue
+                if cn is None or ca is None or cn > cn_upper or ca > ca_upper:
+                    events.append(
+                        {
+                            "event_type": "BAD_CN_LINK",
+                            "chain_id": chain.name,
+                            "left_residue": left_num,
+                            "right_residue": right_num,
+                            "missing_residue_count": 0,
+                            "missing_residues": "",
+                            "cn_distance": cn,
+                            "ca_distance": ca,
+                        }
+                    )
+    events.sort(
+        key=lambda row: (
+            0 if row["event_type"] == "BAD_CN_LINK" else 1,
+            -(float(row.get("cn_distance") or 0.0)),
+            str(row["chain_id"]),
+            int(row["left_residue"]),
+        )
+    )
+    return events
+
+
+def event_signature(event: dict[str, Any]) -> tuple[str, str, int, int]:
+    return (
+        str(event["event_type"]),
+        str(event["chain_id"]),
+        int(event["left_residue"]),
+        int(event["right_residue"]),
+    )
+
+
+def chain_residue_map(structure: gemmi.Structure, chain_id: str) -> dict[int, gemmi.Residue]:
+    for chain in structure[0]:
+        if chain.name == chain_id:
+            return {int(residue.seqid.num): residue for residue in polymer_residues(chain)}
+    return {}
+
+
+def target_path_metrics(
+    structure: gemmi.Structure,
+    chain_id: str,
+    left_residue: int,
+    right_residue: int,
+) -> dict[str, Any]:
+    residues = chain_residue_map(structure, chain_id)
+    expected = list(range(left_residue, right_residue + 1))
+    missing = [number for number in expected if number not in residues]
+    links: list[dict[str, Any]] = []
+    if not missing:
+        for left_num, right_num in zip(expected, expected[1:]):
+            left = residues[left_num]
+            right = residues[right_num]
+            links.append(
+                {
+                    "left_residue": left_num,
+                    "right_residue": right_num,
+                    "cn_distance": distance(atom(left, "C"), atom(right, "N")),
+                    "ca_distance": distance(atom(left, "CA"), atom(right, "CA")),
+                }
+            )
+    return {"expected_residues": expected, "missing_residues": missing, "links": links}
+
+
+def path_is_connected(metrics: dict[str, Any], cn_upper: float = 1.80, ca_upper: float = 4.80) -> bool:
+    if metrics.get("missing_residues") or not metrics.get("links"):
+        return False
+    return all(
+        link.get("cn_distance") is not None
+        and float(link["cn_distance"]) <= cn_upper
+        and link.get("ca_distance") is not None
+        and float(link["ca_distance"]) <= ca_upper
+        for link in metrics["links"]
+    )
+
+
+def ca_displacements(
+    before: gemmi.Structure,
+    after: gemmi.Structure,
+    chain_id: str,
+    residue_numbers: Iterable[int],
+) -> list[float]:
+    before_rows = chain_residue_map(before, chain_id)
+    after_rows = chain_residue_map(after, chain_id)
+    values: list[float] = []
+    for number in residue_numbers:
+        if number not in before_rows or number not in after_rows:
+            continue
+        value = distance(atom(before_rows[number], "CA"), atom(after_rows[number], "CA"))
+        if value is not None and math.isfinite(value):
+            values.append(value)
+    return values
+
+
+def backbone_positions(
+    structure: gemmi.Structure,
+    chain_id: str,
+    residue_numbers: Iterable[int],
+) -> list[gemmi.Position]:
+    residues = chain_residue_map(structure, chain_id)
+    values: list[gemmi.Position] = []
+    for number in residue_numbers:
+        residue = residues.get(number)
+        if residue is None:
+            continue
+        for candidate in residue:
+            if candidate.name.strip() in BACKBONE_NAMES:
+                values.append(candidate.pos)
+    return values
+
+
+def read_grid(path: Path | None) -> gemmi.FloatGrid | None:
+    if path is None or not str(path).strip() or not path.exists():
+        return None
+    ccp4 = gemmi.read_ccp4_map(str(path))
+    # Gemmi 0.6.x requires an explicit default value; newer releases accept
+    # the same call, so this remains portable across the server/local builds.
+    ccp4.setup(0.0)
+    return ccp4.grid
+
+
+def mean_grid_value(grid: gemmi.FloatGrid | None, positions: Iterable[gemmi.Position]) -> float | None:
+    if grid is None:
+        return None
+    values = [float(grid.interpolate_value(position)) for position in positions]
+    values = [value for value in values if math.isfinite(value)]
+    return sum(values) / len(values) if values else None
+
+
+def safe_ratio(value: float | None, baseline: float | None) -> float | None:
+    if value is None or baseline is None or baseline <= 1e-8:
+        return None
+    return value / baseline

@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=cfhot_s1v2
+#SBATCH --partition=cpu
+#SBATCH --qos=cpu96
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=32
+#SBATCH --mem=96G
+#SBATCH --time=48:00:00
+#SBATCH --array=0-2%3
+#SBATCH --output=@RUN_ROOT@/logs/%x-%A_%a.out
+#SBATCH --error=@RUN_ROOT@/logs/%x-%A_%a.err
+
+set -euo pipefail
+ROOT=@RUN_ROOT@
+source "${ROOT}/slurm/common_case.sh"
+require_cnode
+load_case_row "${ROOT}" "${SLURM_ARRAY_TASK_ID}"
+PY=@TOOLS_HOME@/.conda/envs/mapagent/bin/python
+S1="${RUNTIME_ROOT}/stage1_connectivity"
+OUT="${RUNTIME_ROOT}/stage1_connectivity_v2"
+rm -rf "${OUT}"
+mkdir -p "${OUT}"
+
+source @TOOLS_HOME@/apps/phenix-2.0-5936-cuda12/phenix_env.sh
+source @TOOLS_HOME@/map_agent_next_round_current/env_next_round.sh >/dev/null
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+
+"${PY}" "${ROOT}/scripts/run_stage1_connectivity_rescue_v2.py" \
+  --base-panel "${S1}/stage1_base_panel.tsv" \
+  --start-model "${S1}/stage1_post_qc_model.cif" \
+  --output-dir "${OUT}" \
+  --coot-script @TOOLS_HOME@/map_agent_next_round_current/map_agent_suite/region_actions/expert_actions/run_coot_expert_action.py \
+  --composite-script @TOOLS_HOME@/map_agent_next_round_current/map_agent_suite/region_actions/expert_actions/run_targeted_gap_fill_composite_panel_v2.py \
+  --targeted-gap-script @TOOLS_HOME@/map_agent_next_round_current/map_agent_suite/region_actions/expert_actions/run_targeted_gap_fill_action_v2.py \
+  --connectivity-gate-script "${ROOT}/scripts/evaluate_stage1_connectivity_gate.py" \
+  --geometry-gate-script "${ROOT}/scripts/evaluate_stage1_local_geometry_gate.py" \
+  --python "${PY}" --coot-mini-rsr /opt/ccpem-1.6.0/bin/coot-mini-rsr \
+  --max-short-gap-residues 3 --max-events 200 --coot-timeout-seconds 600
+
+find "${OUT}" -type f -print0 | sort -z | xargs -0 sha256sum >"${OUT}/stage1_connectivity_v2_sha256.tsv"

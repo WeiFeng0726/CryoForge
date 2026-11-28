@@ -1,0 +1,80 @@
+"""Report exact construct numbering and model-only fragment/copy evidence."""
+from itertools import combinations
+import math
+import os
+import socket
+
+import gemmi
+
+from prepare_historical import FRESH, INPUTS, ROOT, catalog, checked, read, save
+
+CASES = ('21FS', '9TLF', '11PH', '10BZ')
+
+
+def chain_data(pdb):
+    entities = catalog(INPUTS/'inputs'/pdb)
+    doc = read(INPUTS/'initializers'/pdb/'READY.json')
+    model = checked(doc['model'], doc['model_sha256'])
+    worker = FRESH/'workers'/pdb
+    case = read(worker/'qualification/READY.json')
+    frozen_input = worker/'input/backend_output/initial.cif'
+    if case['input_hashes'][str(frozen_input)] != doc['model_sha256']:
+        raise ValueError('Frozen starting model identity drift')
+    structure = gemmi.read_structure(str(model))
+    if len(structure) != 1:
+        raise ValueError('Expected one coordinate model')
+    seqs = sorted({x[2] for x in entities})
+    groups = {seq: [] for seq in seqs}
+    names = set()
+    for chain in structure[0]:
+        if chain.name in names:
+            raise ValueError('Repeated physical input chain identity: ' + chain.name)
+        names.add(chain.name)
+        residues = {}
+        ca = {}
+        for r in chain:
+            k = r.seqid.num
+            aa = gemmi.find_tabulated_residue(r.name)
+            if not aa.is_amino_acid() or not k or k in residues or r.seqid.icode.strip():
+                raise ValueError(f'Unsupported source residue identity: {chain.name} {r.seqid}')
+            residues[k] = aa.one_letter_code.upper()
+            a = r.find_atom('CA', '*')
+            if a:
+                ca[k] = (a.pos.x, a.pos.y, a.pos.z)
+        options = [s for s in seqs if residues and all(1 <= n <= len(s) and s[n-1] == a for n, a in residues.items())]
+        if len(options) != 1:
+            raise ValueError('No unique numbered construct match for ' + chain.name)
+        groups[options[0]].append((chain.name, residues, ca))
+    return model, structure, entities, groups
+
+
+def probe(pdb):
+    _, _, entities, groups = chain_data(pdb)
+    out = []
+    for seq, chains in groups.items():
+        items = dict(targets=[x[0] for x in entities if x[2] == seq], fragments=[], pairs=[])
+        for name, r, _ in chains:
+            runs = []
+            for n in sorted(r):
+                if not runs or n != runs[-1][-1] + 1:
+                    runs.append([n, n])
+                else:
+                    runs[-1][-1] = n
+            items['fragments'].append(dict(chain=name, count=len(r), runs=runs))
+        for (a, ar, ac), (b, br, bc) in combinations(chains, 2):
+            ov = sorted(ar.keys() & br.keys())
+            overlaps = [round(math.dist(ac[n], bc[n]), 2) for n in ov if n in ac and n in bc]
+            combined = sorted([(n, 'a', x) for n, x in ac.items()] + [(n, 'b', x) for n, x in bc.items()])
+            cross = [[i, j, round(math.dist(x, y), 2)] for (i, d, x), (j, e, y) in zip(combined, combined[1:])
+                     if d != e and i < j]
+            items['pairs'].append(dict(chains=[a,b], overlap=len(ov), same_position_ca_minmax=(
+                [min(overlaps), max(overlaps)] if overlaps else None), joins=sorted(cross,key=lambda t:(t[1]-t[0],t[2]))[:6]))
+        out.append(items)
+    return out
+
+
+if __name__ == '__main__':
+    if not os.getenv('SLURM_JOB_ID') or not socket.gethostname().startswith('cnode'):
+        raise RuntimeError('Requires CPU compute node')
+    for pdb in CASES:
+        save(ROOT/f'{pdb}_CHAIN_PROBE.json', probe(pdb))

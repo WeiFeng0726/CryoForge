@@ -1,0 +1,479 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import traceback
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional
+
+SUITE_ROOT = Path(
+    os.environ.get(
+        "MAP_AGENT_SUITE_ROOT",
+        "@TOOLS_HOME@/map_agent_next_round_current/map_agent_suite",
+    )
+).expanduser()
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(SUITE_ROOT / "region_actions"))
+    sys.path.insert(0, str(SUITE_ROOT))
+    sys.path.append(str(Path(__file__).resolve().parent))
+    sys.path.append(str(Path(__file__).resolve().parents[1]))
+
+DEFAULT_SUITE_ROOT = SUITE_ROOT
+
+from common import action_output_dir as common_action_output_dir, read_tsv, sample_mode_lookup, write_json
+from evaluate_action_outcome import evaluate_action_outcome
+from loop_common import (
+    ACTION_REGISTRY_VERSION,
+    DEFAULT_GNN_MODEL_VERSION,
+    DEFAULT_POLICY_VERSION,
+    EXECUTOR_VERSION,
+    QC_VERSION,
+    REWARD_VERSION,
+    attempt_id,
+    infer_candidate_model_from_action_dir,
+    load_json,
+    state_lookup,
+)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Execute one selected action from a parallel repair round.")
+    parser.add_argument("--workspace-root", required=True)
+    parser.add_argument("--round-index", type=int, required=True)
+    parser.add_argument("--row-index", type=int, required=True, help="1-based row index inside selected_actions.tsv")
+    parser.add_argument("--selected-actions-path", required=True)
+    parser.add_argument("--python-bin", default="@TOOLS_HOME@/.conda/envs/mapagent/bin/python")
+    parser.add_argument("--action-script", default=str(DEFAULT_SUITE_ROOT / "region_actions" / "execute_region_action.py"))
+    parser.add_argument("--eval-script", default=str(DEFAULT_SUITE_ROOT / "evaluation" / "evaluate_initial_models.py"))
+    parser.add_argument("--tool-config", default=str(DEFAULT_SUITE_ROOT / "evaluation" / "external_metric_config.json"))
+    parser.add_argument("--quality-script", default=str(DEFAULT_SUITE_ROOT / "standardized_quality" / "run_standardized_quality_pipeline.py"))
+    parser.add_argument("--nproc", type=int, default=8)
+    parser.add_argument("--action-timeout-seconds", type=int, default=int(os.environ.get("MAP_AGENT_ACTION_TIMEOUT_SECONDS", "0") or 0))
+    parser.add_argument("--max-local-window-residues", type=int, default=int(os.environ.get("MAP_AGENT_MAX_LOCAL_WINDOW_RESIDUES", "0") or 0))
+    parser.add_argument("--local-refine-macro-cycles", type=int, default=int(os.environ.get("MAP_AGENT_LOCAL_REFINE_MACRO_CYCLES", "0") or 0))
+    parser.add_argument("--local-refine-flank-residues", type=int, default=int(os.environ.get("MAP_AGENT_LOCAL_REFINE_FLANK_RESIDUES", "0") or 0))
+    parser.add_argument("--local-rebuild-refine-macro-cycles", type=int, default=int(os.environ.get("MAP_AGENT_LOCAL_REBUILD_REFINE_MACRO_CYCLES", "0") or 0))
+    parser.add_argument("--local-rebuild-final-refine-mode", choices=["auto", "always", "skip"], default=os.environ.get("MAP_AGENT_LOCAL_REBUILD_FINAL_REFINE_MODE", "").strip().lower())
+    parser.add_argument("--local-rebuild-seed-source", choices=["auto", "current", "prior"], default=os.environ.get("MAP_AGENT_LOCAL_REBUILD_SEED_SOURCE", "").strip().lower())
+    parser.add_argument("--skip-dock-for-current-seed", action="store_true", default=os.environ.get("MAP_AGENT_SKIP_DOCK_FOR_CURRENT_SEED", "").strip().lower() in {"1", "true", "yes", "y"})
+    parser.add_argument("--local-rebuild-probe-min-score", type=float, default=float(os.environ.get("MAP_AGENT_LOCAL_REBUILD_PROBE_MIN_SCORE", "0") or 0))
+    parser.add_argument(
+        "--current-seed-perturb-mode",
+        choices=["none", "target"],
+        default=os.environ.get("MAP_AGENT_CURRENT_SEED_PERTURB_MODE", "").strip().lower(),
+    )
+    parser.add_argument(
+        "--current-seed-perturb-amplitude",
+        type=float,
+        default=float(os.environ.get("MAP_AGENT_CURRENT_SEED_PERTURB_AMPLITUDE", "0") or 0),
+    )
+    parser.add_argument("--local-dock-timeout-seconds", type=int, default=int(os.environ.get("MAP_AGENT_LOCAL_DOCK_TIMEOUT_SECONDS", "0") or 0))
+    parser.add_argument(
+        "--local-fragment-refine-timeout-seconds",
+        type=int,
+        default=int(os.environ.get("MAP_AGENT_LOCAL_FRAGMENT_REFINE_TIMEOUT_SECONDS", "0") or 0),
+    )
+    parser.add_argument("--local-final-refine-timeout-seconds", type=int, default=int(os.environ.get("MAP_AGENT_LOCAL_FINAL_REFINE_TIMEOUT_SECONDS", "0") or 0))
+    parser.add_argument("--prior-replace-mode", choices=["full", "local"], default=os.environ.get("MAP_AGENT_PRIOR_REPLACE_MODE", "local").strip().lower() or "local")
+    parser.add_argument(
+        "--allow-prior-full-proxy",
+        action="store_true",
+        default=os.environ.get("MAP_AGENT_ALLOW_PRIOR_FULL_PROXY", "").strip().lower() in {"1", "true", "yes", "y"},
+        help="Forward explicit permission for the legacy full-model prior replacement proxy.",
+    )
+    parser.add_argument("--prior-min-window-coverage", type=float, default=float(os.environ.get("MAP_AGENT_PRIOR_MIN_WINDOW_COVERAGE", "0") or 0))
+    parser.add_argument("--prior-preflight-mode", choices=["off", "report", "require"], default=os.environ.get("MAP_AGENT_PRIOR_PREFLIGHT_MODE", "").strip().lower())
+    parser.add_argument("--prior-preflight-min-alignment-identity", type=float, default=float(os.environ.get("MAP_AGENT_PRIOR_PREFLIGHT_MIN_ALIGNMENT_IDENTITY", "0") or 0))
+    parser.add_argument(
+        "--prior-preflight-min-correspondence-confidence",
+        type=float,
+        default=float(os.environ.get("MAP_AGENT_PRIOR_PREFLIGHT_MIN_CORRESPONDENCE_CONFIDENCE", "0.68") or 0.68),
+    )
+    parser.add_argument("--prior-preflight-min-score", type=float, default=float(os.environ.get("MAP_AGENT_PRIOR_PREFLIGHT_MIN_SCORE", "0") or 0))
+    parser.add_argument("--prior-preflight-max-window-residues", type=int, default=int(os.environ.get("MAP_AGENT_PRIOR_PREFLIGHT_MAX_WINDOW_RESIDUES", "0") or 0))
+    parser.add_argument("--prior-preflight-max-map-size-gb", type=float, default=float(os.environ.get("MAP_AGENT_PRIOR_PREFLIGHT_MAX_MAP_SIZE_GB", "0") or 0))
+    parser.add_argument("--prior-preflight-max-model-atoms", type=int, default=int(os.environ.get("MAP_AGENT_PRIOR_PREFLIGHT_MAX_MODEL_ATOMS", "0") or 0))
+    parser.add_argument("--prior-preflight-require-chain-match", action="store_true", default=os.environ.get("MAP_AGENT_PRIOR_PREFLIGHT_REQUIRE_CHAIN_MATCH", "").strip().lower() in {"1", "true", "yes", "y"})
+    parser.add_argument("--prior-placement-mode", choices=["dock", "auto", "anchored"], default=os.environ.get("MAP_AGENT_PRIOR_PLACEMENT_MODE", "").strip().lower())
+    parser.add_argument("--prior-anchored-max-rmsd", type=float, default=float(os.environ.get("MAP_AGENT_PRIOR_ANCHORED_MAX_RMSD", "0") or 0))
+    parser.add_argument(
+        "--prior-anchored-short-window-max-rmsd",
+        type=float,
+        default=float(os.environ.get("MAP_AGENT_PRIOR_ANCHORED_SHORT_WINDOW_MAX_RMSD", "4.0") or 4.0),
+    )
+    parser.add_argument("--prior-anchored-min-common-atoms", type=int, default=int(os.environ.get("MAP_AGENT_PRIOR_ANCHORED_MIN_COMMON_ATOMS", "0") or 0))
+    parser.add_argument("--prior-anchored-min-ca-atoms", type=int, default=int(os.environ.get("MAP_AGENT_PRIOR_ANCHORED_MIN_CA_ATOMS", "3") or 3))
+    parser.add_argument("--prior-dock-timeout-seconds", type=int, default=int(os.environ.get("MAP_AGENT_PRIOR_DOCK_TIMEOUT_SECONDS", "0") or 0))
+    parser.add_argument("--prior-refine-timeout-seconds", type=int, default=int(os.environ.get("MAP_AGENT_PRIOR_REFINE_TIMEOUT_SECONDS", "0") or 0))
+    parser.add_argument("--qc-policy-version", default=os.environ.get("MAP_AGENT_QC_POLICY_VERSION", "v1"))
+    parser.add_argument("--qc-evidence-mode", choices=["benchmark", "deployable"], default=os.environ.get("MAP_AGENT_QC_EVIDENCE_MODE", "benchmark"))
+    parser.add_argument("--qc-timeout-seconds", type=int, default=int(os.environ.get("MAP_AGENT_QC_TIMEOUT_SECONDS", "0") or 0))
+    parser.add_argument("--metric-timeout-seconds", type=int, default=int(os.environ.get("MAP_AGENT_METRIC_TIMEOUT_SECONDS", "0") or 0))
+    parser.add_argument(
+        "--skip-legacy-qc",
+        action="store_true",
+        help=(
+            "Generate the candidate and provenance records without running the legacy "
+            "per-action full-model benchmark QC. A separate deployable local post-QC "
+            "must classify the candidate before promotion."
+        ),
+    )
+    return parser.parse_args()
+
+
+def task_result_path(round_dir: Path, row_index: int) -> Path:
+    return round_dir / "task_results" / f"task_{int(row_index):03d}.json"
+
+
+def resolve_action_output_dir(workspace_root: Path, row: Dict[str, str]) -> Path:
+    explicit = str(row.get("action_output_dir", "")).strip()
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    sample_mode_row = sample_mode_lookup(workspace_root)[(row["sample_id"], row["init_mode"])]
+    return common_action_output_dir(sample_mode_row, row["region_id"], row["action_name"]).resolve()
+
+
+def selected_row_prior_model_path(row: Dict[str, str]) -> str:
+    for key in (
+        "AF_model_path",
+        "af_model_path",
+        "reference_model_path",
+        "prior_model_path",
+        "af_reference_path",
+        "reference_path",
+    ):
+        text = str(row.get(key, "") or "").strip()
+        if not text:
+            continue
+        path = Path(text).expanduser()
+        try:
+            if path.exists():
+                return str(path.resolve())
+        except Exception:
+            continue
+    return ""
+
+
+def _path_is_inside(path: Path, parent: Path) -> bool:
+    try:
+        path.resolve().relative_to(parent.resolve())
+        return True
+    except Exception:
+        return False
+
+
+def _action_output_binding_fields(action_output_dir: Path, candidate_model: Optional[Path]) -> Dict[str, str]:
+    run_summary = load_json(action_output_dir / "run_summary.json", {}) or {}
+    recorded = str(run_summary.get("action_output_dir", "")).strip() if isinstance(run_summary, dict) else ""
+    if not run_summary:
+        action_dir_match = "missing_run_summary"
+    elif not recorded:
+        action_dir_match = "missing_recorded_action_output_dir"
+    else:
+        try:
+            action_dir_match = "true" if Path(recorded).resolve() == action_output_dir.resolve() else "false"
+        except Exception:
+            action_dir_match = "unresolved"
+    return {
+        "run_summary_action_output_dir": recorded,
+        "action_dir_match": action_dir_match,
+        "candidate_model_exists": "true" if candidate_model and candidate_model.exists() else "false",
+        "candidate_model_in_action_dir": "true" if candidate_model and _path_is_inside(candidate_model, action_output_dir) else "false",
+    }
+
+
+def _fallback_payload(
+    *,
+    workspace_root: Path,
+    round_index: int,
+    row: Dict[str, str],
+    action_output_dir: Path,
+    reason: str,
+    error_text: str,
+) -> Dict[str, object]:
+    sample_mode_row = sample_mode_lookup(workspace_root)[(row["sample_id"], row["init_mode"])]
+    state_row = state_lookup(workspace_root).get((row["sample_id"], row["init_mode"]), {})
+    current_model_path = str(state_row.get("current_model_path", "") or sample_mode_row.get("init_model_path", ""))
+    candidate_model = infer_candidate_model_from_action_dir(action_output_dir)
+    binding_fields = _action_output_binding_fields(action_output_dir, candidate_model)
+    this_attempt_id = attempt_id(row["sample_id"], row["init_mode"], row["region_id"], row["action_name"], round_index)
+    timestamp = datetime.now().isoformat(timespec="seconds")
+    post_qc_exception = "qc" in reason.lower() or "qscore" in error_text.lower()
+    attempt_row = {
+        "attempt_id": this_attempt_id,
+        "round_index": int(round_index),
+        "sample_id": row["sample_id"],
+        "init_mode": row["init_mode"],
+        "region_id": row["region_id"],
+        "action_name": row["action_name"],
+        "action_output_dir": str(action_output_dir),
+        **binding_fields,
+        "mode_result_dir": sample_mode_row.get("mode_result_dir", ""),
+        "current_model_path": current_model_path,
+        "candidate_model_path": str(candidate_model) if candidate_model else "",
+        "action_status": "task_exception",
+        "execution_status": "technical_exception",
+        "mask_reason": "",
+        "executed_flag": "false",
+        "failure_stage": "parallel_task_exception",
+        "heavy_step_failed_flag": "false",
+        "post_qc_exception_flag": "true" if post_qc_exception else "false",
+        "technical_failure_flag": "true",
+        "structural_failure_flag": "false",
+        "action_backend": row.get("action_executor_backend", ""),
+        "action_return_code": "",
+        "qc_action_bundle": "",
+        "qc_policy_label": "",
+        "qc_version": QC_VERSION,
+        "reward_version": REWARD_VERSION,
+        "executor_version": EXECUTOR_VERSION,
+        "action_registry_version": ACTION_REGISTRY_VERSION,
+        "policy_version": row.get("policy_source", DEFAULT_POLICY_VERSION),
+        "gnn_model_version": DEFAULT_GNN_MODEL_VERSION,
+        "rl_model_version": row.get("rl_model_version", ""),
+        "started_at": "",
+        "completed_at": timestamp,
+        "notes": reason,
+    }
+    outcome_row = {
+        "attempt_id": this_attempt_id,
+        "round_index": int(round_index),
+        "sample_id": row["sample_id"],
+        "init_mode": row["init_mode"],
+        "region_id": row["region_id"],
+        "action_name": row["action_name"],
+        "action_output_dir": str(action_output_dir),
+        **binding_fields,
+        "current_model_path": current_model_path,
+        "candidate_model_path": str(candidate_model) if candidate_model else "",
+        "action_status": "task_exception",
+        "execution_status": "technical_exception",
+        "mask_reason": "",
+        "executed_flag": "false",
+        "failure_stage": "parallel_task_exception",
+        "heavy_step_failed_flag": "false",
+        "post_qc_exception_flag": "true" if post_qc_exception else "false",
+        "technical_failure_flag": "true",
+        "structural_failure_flag": "false",
+        "before_region_id": row["region_id"],
+        "after_region_id": "",
+        "before_region_severity_score": "",
+        "after_region_severity_score": "",
+        "delta_region_severity_score": "",
+        "before_region_confidence_score": "",
+        "after_region_confidence_score": "",
+        "delta_region_confidence_score": "",
+        "before_mean_q_score": "",
+        "after_mean_q_score": "",
+        "delta_mean_q_score": "",
+        "before_mean_fsc_q": "",
+        "after_mean_fsc_q": "",
+        "delta_mean_fsc_q": "",
+        "before_quality_summary_score": "",
+        "after_quality_summary_score": "",
+        "delta_quality_summary_score": "",
+        "before_adjusted_quality_score": "",
+        "after_adjusted_quality_score": "",
+        "delta_adjusted_quality_score": "",
+        "before_severe_error_residue_count": "",
+        "after_severe_error_residue_count": "",
+        "delta_severe_error_residue_count": "",
+        "before_region_count": "",
+        "after_region_count": "",
+        "region_resolved_flag": "false",
+        "outcome_label": "worse",
+        "decision_label": "rollback",
+        "decision_reason": reason,
+        "promotion_recommended_flag": "false",
+        "realized_gain": 0.0,
+        "realized_risk": 1.0,
+        "quality_gain_component": 0.0,
+        "risk_penalty_component": -0.55,
+        "compute_penalty_component": 0.0,
+        "technical_failure_penalty_component": -0.10,
+        "rollback_penalty_component": -0.25,
+        "final_reward_proxy": -0.90,
+        "qc_action_bundle": "",
+        "qc_common_core_actions": "",
+        "qc_action_specific_actions": "",
+        "qc_policy_label": "",
+        "qc_policy_reason": error_text,
+        "qc_status": "task_exception",
+        "qc_error_summary": error_text if post_qc_exception else "",
+        "qc_workspace_root": "",
+        "qc_results_root": "",
+        "qc_version": QC_VERSION,
+        "reward_version": REWARD_VERSION,
+        "executor_version": EXECUTOR_VERSION,
+        "action_registry_version": ACTION_REGISTRY_VERSION,
+        "policy_version": row.get("policy_source", DEFAULT_POLICY_VERSION),
+        "gnn_model_version": DEFAULT_GNN_MODEL_VERSION,
+        "rl_model_version": row.get("rl_model_version", ""),
+        "label_source": "parallel_wave_exception_fallback_v3",
+    }
+    return {
+        "attempt": attempt_row,
+        "outcome": outcome_row,
+        "error": error_text,
+    }
+
+
+def main() -> int:
+    args = parse_args()
+    workspace_root = Path(args.workspace_root).resolve()
+    selected_actions_path = Path(args.selected_actions_path).resolve()
+    round_dir = selected_actions_path.parent
+    result_path = task_result_path(round_dir, args.row_index)
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    rows: List[Dict[str, str]] = read_tsv(selected_actions_path)
+    if args.row_index < 1 or args.row_index > len(rows):
+        payload = {
+            "row_index": int(args.row_index),
+            "status": "no_selection",
+            "selected_count": len(rows),
+        }
+        write_json(result_path, payload)
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+
+    row = dict(rows[args.row_index - 1])
+    action_output_dir = resolve_action_output_dir(workspace_root, row)
+    row["action_output_dir"] = str(action_output_dir)
+    write_json(
+        result_path,
+        {
+            "row_index": int(args.row_index),
+            "status": "running",
+            "selected_row": row,
+            "action_output_dir": str(action_output_dir),
+        },
+    )
+    try:
+        action_cmd = [
+                args.python_bin,
+                args.action_script,
+                "--workspace-root",
+                str(workspace_root),
+                "--sample-id",
+                row["sample_id"],
+                "--init-mode",
+                row["init_mode"],
+                "--region-id",
+                row["region_id"],
+                "--action-name",
+                row["action_name"],
+                "--action-output-dir",
+                str(action_output_dir),
+                "--execute",
+                "--nproc",
+                str(args.nproc),
+            ]
+        prior_model_path = selected_row_prior_model_path(row)
+        if prior_model_path:
+            action_cmd.extend(["--prior-model-path-override", prior_model_path])
+        for flag, value in [
+            ("--action-timeout-seconds", args.action_timeout_seconds),
+            ("--max-local-window-residues", args.max_local_window_residues),
+            ("--local-refine-macro-cycles", args.local_refine_macro_cycles),
+            ("--local-refine-flank-residues", args.local_refine_flank_residues),
+            ("--local-rebuild-refine-macro-cycles", args.local_rebuild_refine_macro_cycles),
+            ("--local-dock-timeout-seconds", args.local_dock_timeout_seconds),
+            ("--local-fragment-refine-timeout-seconds", args.local_fragment_refine_timeout_seconds),
+            ("--local-final-refine-timeout-seconds", args.local_final_refine_timeout_seconds),
+            ("--prior-min-window-coverage", args.prior_min_window_coverage),
+            ("--prior-preflight-min-alignment-identity", args.prior_preflight_min_alignment_identity),
+            ("--prior-preflight-min-correspondence-confidence", args.prior_preflight_min_correspondence_confidence),
+            ("--prior-preflight-min-score", args.prior_preflight_min_score),
+            ("--prior-preflight-max-window-residues", args.prior_preflight_max_window_residues),
+            ("--prior-preflight-max-map-size-gb", args.prior_preflight_max_map_size_gb),
+            ("--prior-preflight-max-model-atoms", args.prior_preflight_max_model_atoms),
+            ("--prior-anchored-max-rmsd", args.prior_anchored_max_rmsd),
+            ("--prior-anchored-short-window-max-rmsd", args.prior_anchored_short_window_max_rmsd),
+            ("--prior-anchored-min-common-atoms", args.prior_anchored_min_common_atoms),
+            ("--prior-anchored-min-ca-atoms", args.prior_anchored_min_ca_atoms),
+            ("--prior-dock-timeout-seconds", args.prior_dock_timeout_seconds),
+            ("--prior-refine-timeout-seconds", args.prior_refine_timeout_seconds),
+        ]:
+            try:
+                include_value = float(value or 0) > 0.0
+            except Exception:
+                include_value = bool(value)
+            if include_value:
+                action_cmd.extend([flag, str(value)])
+        if str(args.local_rebuild_final_refine_mode).strip():
+            action_cmd.extend(["--local-rebuild-final-refine-mode", str(args.local_rebuild_final_refine_mode).strip()])
+        if str(args.local_rebuild_seed_source).strip():
+            action_cmd.extend(["--local-rebuild-seed-source", str(args.local_rebuild_seed_source).strip()])
+        if args.skip_dock_for_current_seed:
+            action_cmd.append("--skip-dock-for-current-seed")
+        if float(args.local_rebuild_probe_min_score or 0) > 0.0:
+            action_cmd.extend(["--local-rebuild-probe-min-score", str(float(args.local_rebuild_probe_min_score))])
+        if str(args.current_seed_perturb_mode).strip():
+            action_cmd.extend(["--current-seed-perturb-mode", str(args.current_seed_perturb_mode).strip()])
+        if float(args.current_seed_perturb_amplitude or 0) > 0.0:
+            action_cmd.extend(["--current-seed-perturb-amplitude", str(float(args.current_seed_perturb_amplitude))])
+        if str(args.prior_replace_mode).strip():
+            action_cmd.extend(["--prior-replace-mode", str(args.prior_replace_mode).strip()])
+        if args.allow_prior_full_proxy:
+            action_cmd.append("--allow-prior-full-proxy")
+        if str(args.prior_preflight_mode).strip():
+            action_cmd.extend(["--prior-preflight-mode", str(args.prior_preflight_mode).strip()])
+        if args.prior_preflight_require_chain_match:
+            action_cmd.append("--prior-preflight-require-chain-match")
+        if str(args.prior_placement_mode).strip():
+            action_cmd.extend(["--prior-placement-mode", str(args.prior_placement_mode).strip()])
+        subprocess.run(
+            action_cmd,
+            check=True,
+        )
+        outcome_payload = evaluate_action_outcome(
+            workspace_root=workspace_root,
+            sample_id=row["sample_id"],
+            init_mode=row["init_mode"],
+            region_id=row["region_id"],
+            action_name=row["action_name"],
+            round_index=args.round_index,
+            action_output_dir=str(action_output_dir),
+            python_bin=args.python_bin,
+            eval_script=args.eval_script,
+            tool_config=args.tool_config,
+            quality_script=args.quality_script,
+            skip_qc=args.skip_legacy_qc,
+            record_global=False,
+            qc_policy_version=args.qc_policy_version,
+            qc_evidence_mode=args.qc_evidence_mode,
+            qc_timeout_seconds=args.qc_timeout_seconds,
+            metric_timeout_seconds=args.metric_timeout_seconds,
+        )
+        payload = {
+            "row_index": int(args.row_index),
+            "status": "completed",
+            "selected_row": row,
+            **outcome_payload,
+        }
+    except Exception as exc:  # noqa: BLE001
+        payload = {
+            "row_index": int(args.row_index),
+            "status": "failed",
+            "selected_row": row,
+            **_fallback_payload(
+                workspace_root=workspace_root,
+                round_index=args.round_index,
+                row=row,
+                action_output_dir=action_output_dir,
+                reason="parallel_wave_task_exception",
+                error_text="".join(traceback.format_exception_only(type(exc), exc)).strip(),
+            ),
+            "traceback": traceback.format_exc(),
+        }
+    write_json(result_path, payload)
+    print(json.dumps({"row_index": int(args.row_index), "status": payload.get("status", "")}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

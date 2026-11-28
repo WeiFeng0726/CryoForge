@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import subprocess
+from pathlib import Path
+
+
+def read_tsv(path: Path) -> list[dict[str, str]]:
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        return [
+            {str(key).strip(): "" if value is None else str(value).strip() for key, value in row.items()}
+            for row in csv.DictReader(handle, delimiter="\t")
+        ]
+
+
+def run(command: list[str], stdout_path: Path, stderr_path: Path) -> int:
+    stdout_path.parent.mkdir(parents=True, exist_ok=True)
+    with stdout_path.open("w", encoding="utf-8") as stdout, stderr_path.open(
+        "w", encoding="utf-8"
+    ) as stderr:
+        return subprocess.run(command, stdout=stdout, stderr=stderr, check=False).returncode
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Generate gold-free local geometry and half-map QC for one Team41 Stage2 candidate."
+    )
+    parser.add_argument("--outcomes", type=Path, required=True)
+    parser.add_argument("--row-index", type=int, required=True)
+    parser.add_argument("--full-map", type=Path, required=True)
+    parser.add_argument("--half-map-1", type=Path, required=True)
+    parser.add_argument("--half-map-2", type=Path, required=True)
+    parser.add_argument("--halfmap-script", type=Path, required=True)
+    parser.add_argument("--python", default=os.environ.get("PYTHON", "python"))
+    parser.add_argument("--output-root", type=Path, required=True)
+    args = parser.parse_args()
+
+    rows = read_tsv(args.outcomes)
+    if args.row_index < 0 or args.row_index >= len(rows):
+        raise SystemExit(f"row_index_out_of_range:{args.row_index}:{len(rows)}")
+    row = rows[args.row_index]
+    candidate_text = row.get("candidate_model_path", "").strip()
+    candidate = Path(candidate_text) if candidate_text else Path("__missing_candidate_model__")
+    attempt_id = row["attempt_id"]
+    output = args.output_root / f"{args.row_index:03d}__{attempt_id}"
+    geometry = output / "residue_geometry"
+    halfmap = output / "halfmap_proxy"
+    geometry.mkdir(parents=True, exist_ok=True)
+    halfmap.mkdir(parents=True, exist_ok=True)
+    if not candidate.exists():
+        payload = {
+            "row_index": args.row_index,
+            "attempt_id": attempt_id,
+            "region_id": row["region_id"],
+            "candidate_model_path": str(candidate),
+            "return_codes": {},
+            "required_outputs_present": False,
+            "technical_status": "missing_candidate_model",
+            "runtime_gold_used": False,
+            "runtime_human_model_used": False,
+        }
+        (output / "candidate_deployable_qc_summary.json").write_text(
+            json.dumps(payload, indent=2), encoding="utf-8"
+        )
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    commands = {
+        "ramalyze": [
+            "phenix.ramalyze",
+            str(candidate),
+            "outliers_only=True",
+            "--json",
+            "--json-filename",
+            str(geometry / "ramalyze.json"),
+        ],
+        "cbetadev": [
+            "phenix.cbetadev",
+            str(candidate),
+            "outliers_only=True",
+            "--json",
+            "--json-filename",
+            str(geometry / "cbetadev.json"),
+        ],
+        "rotalyze": [
+            "phenix.rotalyze",
+            str(candidate),
+            "outliers_only=True",
+            "--json",
+            "--json-filename",
+            str(geometry / "rotalyze.json"),
+        ],
+        "clashscore": [
+            "phenix.clashscore",
+            str(candidate),
+            "--json",
+            "--json-filename",
+            str(geometry / "clashscore.json"),
+        ],
+    }
+    return_codes: dict[str, int] = {}
+    for name, command in commands.items():
+        return_codes[name] = run(
+            command,
+            geometry / f"{name}.stdout.log",
+            geometry / f"{name}.stderr.log",
+        )
+
+    halfmap_command = [
+        args.python,
+        str(args.halfmap_script),
+        "--model",
+        str(candidate),
+        "--full-map",
+        str(args.full_map),
+        "--half-map-1",
+        str(args.half_map_1),
+        "--half-map-2",
+        str(args.half_map_2),
+        "--output-dir",
+        str(halfmap),
+    ]
+    return_codes["halfmap_proxy"] = run(
+        halfmap_command,
+        output / "halfmap_proxy.stdout.log",
+        output / "halfmap_proxy.stderr.log",
+    )
+
+    required = [
+        geometry / "ramalyze.json",
+        geometry / "cbetadev.json",
+        geometry / "rotalyze.json",
+        geometry / "clashscore.json",
+        halfmap / "residue_halfmap_density_proxy.tsv",
+    ]
+    payload = {
+        "row_index": args.row_index,
+        "attempt_id": attempt_id,
+        "region_id": row["region_id"],
+        "candidate_model_path": str(candidate),
+        "return_codes": return_codes,
+        "required_outputs_present": all(path.exists() and path.stat().st_size > 0 for path in required),
+        "runtime_gold_used": False,
+        "runtime_human_model_used": False,
+    }
+    (output / "candidate_deployable_qc_summary.json").write_text(
+        json.dumps(payload, indent=2), encoding="utf-8"
+    )
+    print(json.dumps(payload, indent=2))
+    return 0 if payload["required_outputs_present"] else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

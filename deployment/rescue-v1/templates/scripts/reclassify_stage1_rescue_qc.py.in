@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Apply Stage1 connectivity, geometry and map gates to rescue candidates."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+
+
+def read_tsv(path: Path) -> list[dict[str, str]]:
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        return [
+            {str(key): "" if value is None else str(value) for key, value in row.items() if key is not None}
+            for row in csv.DictReader(handle, delimiter="\t")
+        ]
+
+
+def write_tsv(path: Path, rows: Iterable[Mapping[str, object]]) -> None:
+    materialized = list(rows)
+    columns: list[str] = []
+    seen: set[str] = set()
+    for row in materialized:
+        for key in row:
+            if key not in seen:
+                seen.add(key)
+                columns.append(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        for row in materialized:
+            writer.writerow({key: row.get(key, "") for key in columns})
+
+
+def run_json(command: list[str], output: Path) -> tuple[int, dict[str, Any], str]:
+    process = subprocess.run(command, text=True, capture_output=True, check=False)
+    payload: dict[str, Any] = {}
+    if output.exists():
+        try:
+            loaded = json.loads(output.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                payload = loaded
+        except json.JSONDecodeError:
+            pass
+    error = (process.stderr or process.stdout)[-4000:]
+    return process.returncode, payload, error
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--raw-outcomes", type=Path, required=True)
+    parser.add_argument("--selected-actions", type=Path, required=True)
+    parser.add_argument("--full-map", type=Path, required=True)
+    parser.add_argument("--half-map-1", type=Path, required=True)
+    parser.add_argument("--half-map-2", type=Path, required=True)
+    parser.add_argument("--prior-model", type=Path)
+    parser.add_argument("--connectivity-gate-script", type=Path, required=True)
+    parser.add_argument("--geometry-gate-script", type=Path, required=True)
+    parser.add_argument("--output-root", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--summary", type=Path, required=True)
+    parser.add_argument("--python", default=sys.executable)
+    args = parser.parse_args()
+
+    raw = read_tsv(args.raw_outcomes)
+    selected = read_tsv(args.selected_actions)
+    selected_by_key = {
+        (row.get("sample_id", ""), row.get("region_id", ""), row.get("action_name", "")): row
+        for row in selected
+    }
+    classified: list[dict[str, object]] = []
+    counts: Counter[str] = Counter()
+
+    for index, outcome in enumerate(raw, start=1):
+        key = (outcome.get("sample_id", ""), outcome.get("region_id", ""), outcome.get("action_name", ""))
+        selected_row = selected_by_key.get(key, {})
+        row: dict[str, object] = {**selected_row, **outcome}
+        candidate = Path(str(outcome.get("candidate_model_path", "")))
+        before = Path(str(selected_row.get("current_model_path", "")))
+        audit_dir = args.output_root / f"{index:04d}_{key[1]}_{key[2]}"
+        audit_dir.mkdir(parents=True, exist_ok=True)
+
+        if not candidate.exists() or not before.exists():
+            label, decision, reason, promote = (
+                "not_executed",
+                "technical_review",
+                "candidate_or_baseline_model_missing",
+                False,
+            )
+            connectivity: dict[str, Any] = {}
+            geometry: dict[str, Any] = {}
+        else:
+            connectivity_path = audit_dir / "connectivity_gate.json"
+            command = [
+                args.python,
+                str(args.connectivity_gate_script),
+                "--before-model",
+                str(before),
+                "--after-model",
+                str(candidate),
+                "--event-type",
+                str(selected_row.get("event_type", "")),
+                "--chain",
+                str(selected_row.get("chain_id", "")),
+                "--left-residue",
+                str(selected_row.get("left_residue") or selected_row.get("start_residue", "")),
+                "--right-residue",
+                str(selected_row.get("right_residue") or selected_row.get("end_residue", "")),
+                "--full-map",
+                str(args.full_map),
+                "--half-map-1",
+                str(args.half_map_1),
+                "--half-map-2",
+                str(args.half_map_2),
+                "--output",
+                str(connectivity_path),
+            ]
+            if args.prior_model and args.prior_model.exists():
+                command.extend(["--prior-model", str(args.prior_model)])
+            code, connectivity, connectivity_error = run_json(command, connectivity_path)
+            if code != 0 or not connectivity.get("accepted"):
+                reason_token = str(connectivity.get("decision_reason") or connectivity.get("reason") or connectivity_error)
+                regression = any(
+                    token in reason_token.lower()
+                    for token in ("regress", "worse", "map_nonregression_failed", "halfmap")
+                )
+                label = "worse" if regression else "unchanged"
+                decision = "rollback" if regression else "keep_original"
+                reason = "stage1_connectivity_or_map_gate_rejected"
+                promote = False
+                geometry = {}
+            else:
+                geometry_path = audit_dir / "geometry_gate.json"
+                geometry_command = [
+                    args.python,
+                    str(args.geometry_gate_script),
+                    "--before-model",
+                    str(before),
+                    "--after-model",
+                    str(candidate),
+                    "--chain",
+                    str(selected_row.get("chain_id", "")),
+                    "--start-residue",
+                    str(selected_row.get("left_residue") or selected_row.get("start_residue", "")),
+                    "--end-residue",
+                    str(selected_row.get("right_residue") or selected_row.get("end_residue", "")),
+                    "--cache-dir",
+                    str(args.output_root / "geometry_cache"),
+                    "--output",
+                    str(geometry_path),
+                ]
+                geometry_code, geometry, _ = run_json(geometry_command, geometry_path)
+                if geometry_code != 0 or not geometry.get("accepted"):
+                    label, decision, reason, promote = (
+                        "worse",
+                        "rollback",
+                        "stage1_geometry_gate_rejected",
+                        False,
+                    )
+                else:
+                    low_confidence = (
+                        selected_row.get("rescue_confidence_target") == "low_confidence_partial"
+                        or selected_row.get("action_name") == "REF_GUIDED_GAP_BRIDGE_LOWCONF"
+                        or "low" in str(connectivity.get("confidence_label", "")).lower()
+                    )
+                    label = "partial_improved" if low_confidence else "improved"
+                    decision = "accept"
+                    reason = (
+                        "connectivity_improved_geometry_stable_map_halfmap_nonregressed_low_confidence"
+                        if low_confidence
+                        else "connectivity_improved_geometry_stable_map_halfmap_nonregressed"
+                    )
+                    promote = True
+
+        row.update(
+            {
+                "outcome_label": label,
+                "decision_label": decision,
+                "decision_reason": reason,
+                "promotion_recommended_flag": str(promote).lower(),
+                "confidence_label": (
+                    "low_confidence_partial" if label == "partial_improved" else "standard_validated"
+                    if label == "improved"
+                    else "not_promoted"
+                ),
+                "stage1_connectivity_gate_json": json.dumps(connectivity, ensure_ascii=False),
+                "stage1_geometry_gate_json": json.dumps(geometry, ensure_ascii=False),
+                "runtime_gold_used": "false",
+            }
+        )
+        classified.append(row)
+        counts[label] += 1
+
+    write_tsv(args.output, classified)
+    summary = {
+        "records": len(classified),
+        "outcome_counts": dict(counts),
+        "positive_action_records": counts["improved"] + counts["partial_improved"],
+        "runtime_gold_used": False,
+    }
+    args.summary.parent.mkdir(parents=True, exist_ok=True)
+    args.summary.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

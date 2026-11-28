@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=cfhot_qc
+#SBATCH --partition=cpu
+#SBATCH --qos=cpu96
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=32
+#SBATCH --mem=96G
+#SBATCH --time=24:00:00
+#SBATCH --array=0-2%3
+#SBATCH --output=@RUN_ROOT@/logs/%x-%A_%a.out
+#SBATCH --error=@RUN_ROOT@/logs/%x-%A_%a.err
+
+set -euo pipefail
+ROOT=@RUN_ROOT@
+source "${ROOT}/slurm/common_case.sh"
+require_cnode
+load_case_row "${ROOT}" "${SLURM_ARRAY_TASK_ID}"
+PY=@TOOLS_HOME@/.conda/envs/mapagent/bin/python
+MAP="${RUNTIME_INPUTS}/emd_${EMD_ID}.map"
+HALF1="${RUNTIME_INPUTS}/emd_${EMD_ID}_half_map_1.map"
+HALF2="${RUNTIME_INPUTS}/emd_${EMD_ID}_half_map_2.map"
+mkdir -p "${RUNTIME_ROOT}/runtime_qc"
+
+source @TOOLS_HOME@/apps/phenix-2.0-5936-cuda12/phenix_env.sh
+source @TOOLS_HOME@/map_agent_suite/use_map_agent_suite.sh >/dev/null
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+export OPENBLAS_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+export MKL_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+
+for ROLE in init af_prior; do
+  if [[ "${ROLE}" == init ]]; then
+    MODEL="${RUNTIME_INPUTS}/modelangelo_init_runtime_canonical.pdb"
+  else
+    MODEL="${RUNTIME_INPUTS}/af_composite_init_placed.pdb"
+  fi
+  OUT="${RUNTIME_ROOT}/runtime_qc/${ROLE}"
+  rm -rf "${OUT}/phenix" "${OUT}/qscore" "${OUT}/halfmap_proxy" "${OUT}/residue_geometry"
+  mkdir -p "${OUT}/phenix" "${OUT}/qscore" "${OUT}/halfmap_proxy" "${OUT}/residue_geometry"
+  phenix.validation_cryoem "${MODEL}" "${MAP}" resolution="${RESOLUTION}" \
+    --json-filename="${OUT}/phenix/validation_cryoem.json" --overwrite \
+    >"${OUT}/phenix/validation_cryoem.stdout.log" 2>"${OUT}/phenix/validation_cryoem.stderr.log"
+  "${PY}" @TOOLS_HOME@/map_agent_next_round_current/map_agent_suite/tools/run_qscore_mapq.py \
+    --model "${MODEL}" --full-map "${MAP}" --outdir "${OUT}/qscore" \
+    --resolution "${RESOLUTION}" --np "${SLURM_CPUS_PER_TASK}"
+  "${PY}" "${ROOT}/scripts/compute_residue_halfmap_proxy.py" \
+    --model "${MODEL}" --full-map "${MAP}" --half-map-1 "${HALF1}" \
+    --half-map-2 "${HALF2}" --output-dir "${OUT}/halfmap_proxy"
+  phenix.ramalyze "${MODEL}" outliers_only=True --json --json-filename "${OUT}/residue_geometry/ramalyze.json" \
+    >"${OUT}/residue_geometry/ramalyze.stdout.log" 2>"${OUT}/residue_geometry/ramalyze.stderr.log"
+  phenix.rotalyze "${MODEL}" outliers_only=True --json --json-filename "${OUT}/residue_geometry/rotalyze.json" \
+    >"${OUT}/residue_geometry/rotalyze.stdout.log" 2>"${OUT}/residue_geometry/rotalyze.stderr.log"
+  phenix.cbetadev "${MODEL}" outliers_only=True --json --json-filename "${OUT}/residue_geometry/cbetadev.json" \
+    >"${OUT}/residue_geometry/cbetadev.stdout.log" 2>"${OUT}/residue_geometry/cbetadev.stderr.log"
+  phenix.clashscore "${MODEL}" --json --json-filename "${OUT}/residue_geometry/clashscore.json" \
+    >"${OUT}/residue_geometry/clashscore.stdout.log" 2>"${OUT}/residue_geometry/clashscore.stderr.log"
+done
+
+find "${RUNTIME_ROOT}/runtime_qc" -type f -print0 | sort -z | xargs -0 sha256sum \
+  >"${RUNTIME_ROOT}/runtime_qc_sha256.tsv"

@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import csv
+from pathlib import Path
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sample-id", required=True)
+    parser.add_argument("--resolution", required=True)
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--fasta", type=Path, required=True)
+    parser.add_argument("--prior", type=Path, required=True)
+    parser.add_argument("--full-map", type=Path, required=True)
+    parser.add_argument("--half-map-1", type=Path, required=True)
+    parser.add_argument("--half-map-2", type=Path, required=True)
+    parser.add_argument("--sample-dir", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    row = {
+        "sample_id": args.sample_id,
+        "init_mode": "with_sequence",
+        "sample_dir": str(args.sample_dir.resolve()),
+        "workspace_root": str(args.sample_dir.resolve()),
+        "init_model_path": str(args.model.resolve()),
+        "original_init_model_path": str(args.model.resolve()),
+        "prior_model_path": str(args.prior.resolve()),
+        "fasta_path": str(args.fasta.resolve()),
+        "full_map_path": str(args.full_map.resolve()),
+        "half_map1_path": str(args.half_map_1.resolve()),
+        "half_map2_path": str(args.half_map_2.resolve()),
+        "resolution": args.resolution,
+        "path_ready": "true",
+        "has_half_maps": "true",
+        "has_prior": "true",
+        "runtime_gold_used": "false",
+    }
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with args.output.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(row), delimiter="\t")
+        writer.writeheader()
+        writer.writerow(row)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+

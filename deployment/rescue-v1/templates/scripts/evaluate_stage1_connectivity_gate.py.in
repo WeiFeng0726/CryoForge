@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Gold-free connectivity, map/half-map, prior, and anchor gate for Stage1."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from stage1_connectivity_core import (
+    backbone_positions,
+    ca_displacements,
+    chain_residue_map,
+    load_structure,
+    mean_grid_value,
+    path_is_connected,
+    read_grid,
+    safe_ratio,
+    scan_connectivity_events,
+    target_path_metrics,
+)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--before-model", type=Path, required=True)
+    parser.add_argument("--after-model", type=Path, required=True)
+    parser.add_argument("--event-type", choices=("NUMBERING_GAP", "BAD_CN_LINK"), required=True)
+    parser.add_argument("--chain", required=True)
+    parser.add_argument("--left-residue", type=int, required=True)
+    parser.add_argument("--right-residue", type=int, required=True)
+    parser.add_argument("--full-map", type=Path, required=True)
+    parser.add_argument("--half-map-1", type=Path)
+    parser.add_argument("--half-map-2", type=Path)
+    parser.add_argument("--prior-model", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--cn-upper", type=float, default=1.80)
+    parser.add_argument("--ca-upper", type=float, default=4.80)
+    parser.add_argument("--max-anchor-ca-displacement", type=float, default=1.50)
+    parser.add_argument("--max-anchor-mean-displacement", type=float, default=0.75)
+    parser.add_argument("--map-nonregression-ratio", type=float, default=0.90)
+    parser.add_argument("--map-supported-ratio", type=float, default=0.35)
+    parser.add_argument("--prior-rmsd-cutoff", type=float, default=2.00)
+    return parser.parse_args()
+
+
+def dump(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def local_prior_rmsd(
+    before: Any,
+    after: Any,
+    prior: Any | None,
+    chain: str,
+    left: int,
+    right: int,
+) -> dict[str, Any]:
+    if prior is None:
+        return {"evaluable": False, "reason": "missing_prior"}
+    before_rows = chain_residue_map(before, chain)
+    after_rows = chain_residue_map(after, chain)
+    prior_rows = chain_residue_map(prior, chain)
+    anchor_numbers = [
+        value for value in list(range(left - 4, left + 1)) + list(range(right, right + 5))
+        if value in before_rows and value in prior_rows
+    ]
+    target_numbers = [value for value in range(left, right + 1) if value in after_rows and value in prior_rows]
+    if len(anchor_numbers) < 3 or not target_numbers:
+        return {
+            "evaluable": False,
+            "reason": "insufficient_matching_prior_anchors_or_targets",
+            "anchor_count": len(anchor_numbers),
+            "target_count": len(target_numbers),
+        }
+
+    def ca_xyz(rows: dict[int, Any], numbers: list[int]) -> np.ndarray:
+        values = []
+        for number in numbers:
+            atom = next((item for item in rows[number] if item.name.strip() == "CA"), None)
+            values.append([atom.pos.x, atom.pos.y, atom.pos.z])
+        return np.asarray(values, dtype=float)
+
+    mobile = ca_xyz(prior_rows, anchor_numbers)
+    fixed = ca_xyz(before_rows, anchor_numbers)
+    mobile_center = mobile.mean(axis=0)
+    fixed_center = fixed.mean(axis=0)
+    covariance = (mobile - mobile_center).T @ (fixed - fixed_center)
+    u, _, vt = np.linalg.svd(covariance)
+    rotation = u @ vt
+    if np.linalg.det(rotation) < 0:
+        vt[-1, :] *= -1
+        rotation = u @ vt
+    prior_target = (ca_xyz(prior_rows, target_numbers) - mobile_center) @ rotation + fixed_center
+    after_target = ca_xyz(after_rows, target_numbers)
+    rmsd = float(np.sqrt(np.mean(np.sum((prior_target - after_target) ** 2, axis=1))))
+    return {
+        "evaluable": True,
+        "anchor_count": len(anchor_numbers),
+        "target_count": len(target_numbers),
+        "target_coverage": len(target_numbers) / max(1, right - left + 1),
+        "local_ca_rmsd": rmsd,
+    }
+
+
+def main() -> int:
+    args = parse_args()
+    before = load_structure(args.before_model)
+    after = load_structure(args.after_model)
+    prior = load_structure(args.prior_model) if args.prior_model and args.prior_model.exists() else None
+    before_events = scan_connectivity_events(args.before_model, cn_upper=args.cn_upper, ca_upper=args.ca_upper)
+    after_events = scan_connectivity_events(args.after_model, cn_upper=args.cn_upper, ca_upper=args.ca_upper)
+    target_after = target_path_metrics(after, args.chain, args.left_residue, args.right_residue)
+    connected = path_is_connected(target_after, args.cn_upper, args.ca_upper)
+
+    if args.event_type == "NUMBERING_GAP":
+        external_anchors = [args.left_residue - 2, args.left_residue - 1, args.right_residue + 1, args.right_residue + 2]
+        target_numbers = list(range(args.left_residue + 1, args.right_residue))
+    else:
+        # BAD_CN_LINK actions edit left-1:right+1.  Anchors must therefore be
+        # outside that window; treating edited edge residues as anchors creates
+        # false rejections even when the true external scaffold is unchanged.
+        external_anchors = [args.left_residue - 3, args.left_residue - 2, args.right_residue + 2, args.right_residue + 3]
+        target_numbers = [args.left_residue, args.right_residue]
+    anchor_moves = ca_displacements(before, after, args.chain, external_anchors)
+    anchor_max = max(anchor_moves) if anchor_moves else 0.0
+    anchor_mean = sum(anchor_moves) / len(anchor_moves) if anchor_moves else 0.0
+    anchors_stable = anchor_max <= args.max_anchor_ca_displacement and anchor_mean <= args.max_anchor_mean_displacement
+
+    grids = [read_grid(args.full_map), read_grid(args.half_map_1), read_grid(args.half_map_2)]
+    common_numbers = [args.left_residue, args.right_residue]
+    before_common = backbone_positions(before, args.chain, common_numbers)
+    after_common = backbone_positions(after, args.chain, common_numbers)
+    after_target_positions = backbone_positions(after, args.chain, target_numbers)
+    anchor_positions = backbone_positions(before, args.chain, [args.left_residue, args.right_residue])
+    common_ratios = [
+        safe_ratio(mean_grid_value(grid, after_common), mean_grid_value(grid, before_common)) for grid in grids
+    ]
+    target_ratios = [
+        safe_ratio(mean_grid_value(grid, after_target_positions), mean_grid_value(grid, anchor_positions)) for grid in grids
+    ]
+    evaluable_common = [value for value in common_ratios if value is not None]
+    evaluable_target = [value for value in target_ratios if value is not None]
+    map_nonregression = bool(evaluable_common) and min(evaluable_common) >= args.map_nonregression_ratio
+    map_supported = bool(evaluable_target) and min(evaluable_target) >= args.map_supported_ratio
+
+    prior_result = local_prior_rmsd(before, after, prior, args.chain, args.left_residue, args.right_residue)
+    prior_compatible = bool(prior_result.get("evaluable")) and float(prior_result["local_ca_rmsd"]) <= args.prior_rmsd_cutoff
+    event_reduced = len(after_events) <= len(before_events) - 1
+    if map_supported:
+        evidence_route = "high_confidence_map_supported"
+        evidence_pass = True
+    elif args.event_type == "NUMBERING_GAP" and prior_compatible and map_nonregression:
+        evidence_route = "low_confidence_prior_guided"
+        evidence_pass = True
+    elif args.event_type == "BAD_CN_LINK" and map_nonregression:
+        evidence_route = "low_confidence_geometry_connectivity_supported"
+        evidence_pass = True
+    else:
+        evidence_route = "insufficient_repair_evidence"
+        evidence_pass = False
+
+    checks = {
+        "target_path_connected": connected,
+        "global_connectivity_event_count_reduced": event_reduced,
+        "external_anchors_stable": anchors_stable,
+        "map_or_permitted_prior_evidence_passed": evidence_pass,
+    }
+    accepted = all(checks.values())
+    payload = {
+        "status": "connectivity_gate_passed" if accepted else "connectivity_gate_rejected",
+        "accepted": accepted,
+        "confidence_label": evidence_route,
+        "runtime_gold_used": False,
+        "event": {
+            "event_type": args.event_type,
+            "chain_id": args.chain,
+            "left_residue": args.left_residue,
+            "right_residue": args.right_residue,
+        },
+        "checks": checks,
+        "before_connectivity_event_count": len(before_events),
+        "after_connectivity_event_count": len(after_events),
+        "before_event_type_counts": {name: sum(row["event_type"] == name for row in before_events) for name in ("NUMBERING_GAP", "BAD_CN_LINK")},
+        "after_event_type_counts": {name: sum(row["event_type"] == name for row in after_events) for name in ("NUMBERING_GAP", "BAD_CN_LINK")},
+        "target_path_after": target_after,
+        "anchor_ca_displacements": anchor_moves,
+        "anchor_ca_displacement_max": anchor_max,
+        "anchor_ca_displacement_mean": anchor_mean,
+        "map_common_atom_nonregression_ratios": common_ratios,
+        "map_target_to_anchor_support_ratios": target_ratios,
+        "map_nonregression": map_nonregression,
+        "map_supported": map_supported,
+        "prior_compatibility": prior_result,
+        "prior_compatible": prior_compatible,
+        "failed_checks": [name for name, passed in checks.items() if not passed],
+    }
+    dump(args.output, payload)
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0 if accepted else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

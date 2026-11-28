@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=cfhot_v2_s2qc
+#SBATCH --partition=cpu
+#SBATCH --qos=cpu96
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=32
+#SBATCH --mem=96G
+#SBATCH --time=30:00:00
+#SBATCH --array=0-2%3
+#SBATCH --output=@RUN_ROOT@/logs/%x-%A_%a.out
+#SBATCH --error=@RUN_ROOT@/logs/%x-%A_%a.err
+
+set -euo pipefail
+ROOT=@RUN_ROOT@
+source "${ROOT}/slurm/common_case.sh"
+require_cnode
+load_case_row "${ROOT}" "${SLURM_ARRAY_TASK_ID}"
+PY=@TOOLS_HOME@/.conda/envs/mapagent/bin/python
+MODEL="${RUNTIME_ROOT}/stage2_final_after_connectivity_v2/stage2_post_qc_model.cif"
+AFMODEL="${RUNTIME_INPUTS}/af_composite_init_placed.pdb"
+FASTA="${RUNTIME_INPUTS}/runtime_chain_sequences.fasta"
+MAP="${RUNTIME_INPUTS}/emd_${EMD_ID}.map"
+HALF1="${RUNTIME_INPUTS}/emd_${EMD_ID}_half_map_1.map"
+HALF2="${RUNTIME_INPUTS}/emd_${EMD_ID}_half_map_2.map"
+ALIGN="${RUNTIME_INPUTS}/af_composite_residue_alignment.tsv"
+QC="${RUNTIME_ROOT}/stage2_postqc_after_connectivity_v2"
+EVIDENCE="${RUNTIME_ROOT}/runtime_evidence_after_connectivity_v2_stage2"
+GNNROOT="${RUNTIME_ROOT}/gnnrl_after_connectivity_v2_stage2"
+rm -rf "${QC}" "${EVIDENCE}" "${GNNROOT}"
+mkdir -p "${QC}/phenix" "${QC}/qscore" "${QC}/halfmap_proxy" "${QC}/residue_geometry" \
+  "${EVIDENCE}/first_pass" "${EVIDENCE}/af_compatibility" "${GNNROOT}"
+
+source @TOOLS_HOME@/apps/phenix-2.0-5936-cuda12/phenix_env.sh
+source @TOOLS_HOME@/map_agent_suite/use_map_agent_suite.sh >/dev/null
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+export OPENBLAS_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+export MKL_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+
+phenix.validation_cryoem "${MODEL}" "${MAP}" resolution="${RESOLUTION}" \
+  --json-filename="${QC}/phenix/validation_cryoem.json" --overwrite \
+  >"${QC}/phenix/validation_cryoem.stdout.log" 2>"${QC}/phenix/validation_cryoem.stderr.log"
+"${PY}" @TOOLS_HOME@/map_agent_next_round_current/map_agent_suite/tools/run_qscore_mapq.py \
+  --model "${MODEL}" --full-map "${MAP}" --outdir "${QC}/qscore" \
+  --resolution "${RESOLUTION}" --np "${SLURM_CPUS_PER_TASK}"
+"${PY}" "${ROOT}/scripts/compute_residue_halfmap_proxy.py" \
+  --model "${MODEL}" --full-map "${MAP}" --half-map-1 "${HALF1}" \
+  --half-map-2 "${HALF2}" --output-dir "${QC}/halfmap_proxy"
+phenix.ramalyze "${MODEL}" outliers_only=True --json --json-filename "${QC}/residue_geometry/ramalyze.json" \
+  >"${QC}/residue_geometry/ramalyze.stdout.log" 2>"${QC}/residue_geometry/ramalyze.stderr.log"
+phenix.rotalyze "${MODEL}" outliers_only=True --json --json-filename "${QC}/residue_geometry/rotalyze.json" \
+  >"${QC}/residue_geometry/rotalyze.stdout.log" 2>"${QC}/residue_geometry/rotalyze.stderr.log"
+phenix.cbetadev "${MODEL}" outliers_only=True --json --json-filename "${QC}/residue_geometry/cbetadev.json" \
+  >"${QC}/residue_geometry/cbetadev.stdout.log" 2>"${QC}/residue_geometry/cbetadev.stderr.log"
+phenix.clashscore "${MODEL}" --json --json-filename "${QC}/residue_geometry/clashscore.json" \
+  >"${QC}/residue_geometry/clashscore.stdout.log" 2>"${QC}/residue_geometry/clashscore.stderr.log"
+
+"${PY}" "${ROOT}/scripts/build_team41_runtime_evidence.py" \
+  --model "${MODEL}" --full-map "${MAP}" --half-map-1 "${HALF1}" --half-map-2 "${HALF2}" \
+  --fasta "${FASTA}" --qscore-residues "${QC}/qscore/qscore_residue_scores.tsv" \
+  --qscore-summary "${QC}/qscore/qscore_summary.json" --fscq-reliability technical_unusable \
+  --halfmap-proxy-residues "${QC}/halfmap_proxy/residue_halfmap_density_proxy.tsv" \
+  --halfmap-proxy-reliability ok --geometry-dir "${QC}/residue_geometry" \
+  --sample-id "${SAMPLE_ID}" --resolution "${RESOLUTION}" --output-dir "${EVIDENCE}/first_pass"
+"${PY}" "${ROOT}/scripts/build_team41_af_compatibility.py" \
+  --af-model "${AFMODEL}" --auto-model "${MODEL}" --alignment-tsv "${ALIGN}" \
+  --af-qscore "${RUNTIME_ROOT}/runtime_qc/af_prior/qscore/qscore_residue_scores.tsv" \
+  --auto-qscore "${QC}/qscore/qscore_residue_scores.tsv" \
+  --af-halfmap "${RUNTIME_ROOT}/runtime_qc/af_prior/halfmap_proxy/residue_halfmap_density_proxy.tsv" \
+  --auto-halfmap "${QC}/halfmap_proxy/residue_halfmap_density_proxy.tsv" \
+  --regions "${EVIDENCE}/first_pass/runtime_region_candidates.tsv" --output-dir "${EVIDENCE}/af_compatibility"
+"${PY}" "${ROOT}/scripts/build_team41_runtime_evidence.py" \
+  --model "${MODEL}" --full-map "${MAP}" --half-map-1 "${HALF1}" --half-map-2 "${HALF2}" \
+  --fasta "${FASTA}" --qscore-residues "${QC}/qscore/qscore_residue_scores.tsv" \
+  --qscore-summary "${QC}/qscore/qscore_summary.json" --fscq-reliability technical_unusable \
+  --halfmap-proxy-residues "${QC}/halfmap_proxy/residue_halfmap_density_proxy.tsv" \
+  --halfmap-proxy-reliability ok --geometry-dir "${QC}/residue_geometry" \
+  --af-model "${AFMODEL}" --af-compatibility-regions "${EVIDENCE}/af_compatibility/af_region_compatibility.tsv" \
+  --sample-id "${SAMPLE_ID}" --resolution "${RESOLUTION}" --output-dir "${EVIDENCE}"
+
+mkdir -p "${EVIDENCE}/stage0"
+set +e
+"${PY}" @PROJECT_DATA@/models/stage0_safety_weighted_q_20260607/run_stage0_q_inference.py \
+  --input-tsv "${EVIDENCE}/stage0_inference_input.tsv" \
+  --output-tsv "${EVIDENCE}/stage0/stage0_gnnrl_predictions.tsv" \
+  --model-dir @PROJECT_DATA@/models/stage0_safety_weighted_q_20260607
+STAGE0_RC=$?
+set -e
+printf '{"stage0_inference_exit_code":%s,"runtime_gold_used":false}\n' "${STAGE0_RC}" \
+  >"${EVIDENCE}/stage0/stage0_inference_status.json"
+
+"${PY}" "${ROOT}/scripts/prepare_team41_gnnrl_inputs.py" \
+  --regions "${EVIDENCE}/runtime_region_candidates.tsv" --model "${MODEL}" \
+  --fasta "${FASTA}" --sample-id "${SAMPLE_ID}" --output-root "${GNNROOT}"
+"${PY}" @TOOLS_HOME@/map_agent_next_round_current/map_agent_suite/remote_stage_scripts/build_cryoatom_staged_gnnrl_inference_workspace.py \
+  --quality-root "${GNNROOT}/quality_input" --stage1-final-root "${GNNROOT}/stage1_final" \
+  --output-root "${GNNROOT}/workspace" --stage stage3
+
+STAGE3_RUN=@PROJECT_DATA@/dataset/frozen_strict_fullqc_210_stage0_20260524/stage3_gnn_rl_20260619/final_after_regression_strategy/gnn_rl_runs/stage3_final_fast_30ep_20260619_222543
+mkdir -p "${GNNROOT}/predictions/stage3"
+cat >"${GNNROOT}/predictions/stage3/frozen_stage3_manifest.json" <<JSON
+{"version":"stage3_final_fast_30ep_20260619_222543","best_model_path":"${STAGE3_RUN}/best_model.pt","vocab_path":"${STAGE3_RUN}/vocab.json","runtime_gold_used":false}
+JSON
+if [[ -s "${GNNROOT}/workspace/stage3/stage1_action_train.tsv" ]] \
+  && [[ "$(wc -l < "${GNNROOT}/workspace/stage3/stage1_action_train.tsv")" -gt 1 ]]; then
+  "${PY}" "${ROOT}/scripts/export_team41_stage3_gnnrl_predictions.py" \
+    --manifest "${GNNROOT}/predictions/stage3/frozen_stage3_manifest.json" \
+    --action-table "${GNNROOT}/workspace/stage3/stage1_action_train.tsv" \
+    --output "${GNNROOT}/predictions/stage3/stage3_gnnrl_scored.tsv" --batch-size 1024
+else
+  printf '{"status":"no_legal_stage3_actions","sample_id":"%s"}\n' "${SAMPLE_ID}" \
+    >"${GNNROOT}/predictions/stage3/no_action.json"
+fi
+find "${QC}" "${EVIDENCE}" "${GNNROOT}/predictions" -type f -print0 | sort -z | xargs -0 sha256sum \
+  >"${RUNTIME_ROOT}/stage2_postqc_after_connectivity_v2_redetect_sha256.tsv"
+

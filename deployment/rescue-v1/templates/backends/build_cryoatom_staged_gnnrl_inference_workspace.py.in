@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+from collections import Counter
+from pathlib import Path
+from typing import Iterable, Mapping
+
+import torch
+
+
+STAGE2_ACTIONS = [
+    "BACKBONE_GEOMETRY_CLEANUP",
+    "ANCHOR_LOCKED_BACKBONE_IDEALIZE",
+    "COOT_LOCAL_RSR",
+    "BACKBONE_ONLY_RSR",
+    "SKIP_STAGE2_STABLE_ACCEPT",
+]
+
+STAGE3_ACTIONS = [
+    "SIDECHAIN_ROTAMER_FIX",
+    "CLASH_AWARE_ROTAMER_REPACK",
+    "SIDECHAIN_GEOMETRY_REGULARIZE",
+    "SIDECHAIN_COMPLETE_FROM_SEQUENCE",
+    "REFERENCE_GUIDED_SIDECHAIN_COMPLETE_LOWCONF",
+    "SELF_TEMPLATE_SIDECHAIN_COMPLETE_LOWCONF",
+    "SKIP_STAGE3_STABLE_ACCEPT",
+]
+
+
+def read_tsv(path: Path) -> list[dict[str, str]]:
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        return [
+            {str(k).strip(): "" if v is None else str(v).strip() for k, v in row.items() if k is not None}
+            for row in csv.DictReader(handle, delimiter="\t")
+        ]
+
+
+def write_tsv(path: Path, rows: Iterable[Mapping[str, object]]) -> None:
+    rows = list(rows)
+    columns: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        for column in row:
+            if column not in seen:
+                columns.append(column)
+                seen.add(column)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({column: row.get(column, "") for column in columns})
+
+
+def write_json(path: Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def key2(row: Mapping[str, object]) -> tuple[str, str]:
+    return str(row.get("sample_id", "")), str(row.get("init_mode", ""))
+
+
+def key3(row: Mapping[str, object]) -> tuple[str, str, str]:
+    return str(row.get("sample_id", "")), str(row.get("init_mode", "")), str(row.get("region_id", ""))
+
+
+def safe_float(value: object, default: float = 0.0) -> float:
+    try:
+        text = str(value or "").strip()
+        return float(text) if text else default
+    except Exception:
+        return default
+
+
+def safe_int(value: object, default: int = 0) -> int:
+    try:
+        text = str(value or "").strip()
+        return int(float(text)) if text else default
+    except Exception:
+        return default
+
+
+def token(value: object) -> str:
+    digest = hashlib.md5(str(value).encode("utf-8")).hexdigest()[:12]
+    return digest
+
+
+def infer_map_support(row: Mapping[str, object]) -> str:
+    q = safe_float(row.get("mean_q_score"), -1.0)
+    f = safe_float(row.get("mean_fsc_q"), -1.0)
+    if q < 0 and f < 0:
+        return "map_support_unknown"
+    if q >= 0.45 or f >= 0.30:
+        return "high_confidence_map_supported"
+    if q >= 0.35 or f >= 0.20:
+        return "medium_confidence_map_supported"
+    return "low_confidence_geometry_only"
+
+
+def stage1_model_lookup(stage1_final_root: Path) -> dict[tuple[str, str], str]:
+    path = stage1_final_root / "cryoatom_stage1_allgap.repaired_models.tsv"
+    rows = read_tsv(path)
+    out: dict[tuple[str, str], str] = {}
+    for row in rows:
+        model = (
+            row.get("all_gap_repaired_model_path")
+            or row.get("repaired_model_path")
+            or row.get("stage1_final_model_path")
+            or row.get("current_model_path")
+            or row.get("final_model")
+            or ""
+        )
+        if model:
+            out[key2(row)] = str(model)
+    return out
+
+
+def manifest_lookup(quality_root: Path) -> dict[tuple[str, str], dict[str, str]]:
+    rows = read_tsv(quality_root / "sample_mode_manifest.tsv")
+    return {key2(row): row for row in rows}
+
+
+def region_common(row: Mapping[str, object], graph_path: Path, stage: str, subtype: str) -> dict[str, object]:
+    length = max(1, safe_int(row.get("region_length"), 1))
+    severity = safe_float(row.get("region_severity_score"), 0.5)
+    confidence = safe_float(row.get("region_confidence_score"), 0.55)
+    actionability = str(row.get("candidate_actionability") or "")
+    required = severity >= 0.55 and actionability != "low"
+    return {
+        "sample_id": row.get("sample_id", ""),
+        "init_mode": row.get("init_mode", ""),
+        "region_id": row.get("region_id", ""),
+        "chain_id": row.get("chain_id", ""),
+        "start_residue": row.get("start_residue", ""),
+        "end_residue": row.get("end_residue", ""),
+        "region_length": length,
+        "split": "cryoatom_inference",
+        "repair_stage_id": stage,
+        "dominant_error_type": row.get("dominant_error_type", ""),
+        "level1_error_type": "backbone_local_pose" if stage == "stage2" else "sidechain_local_detail",
+        "level2_error_subtype": subtype,
+        "candidate_actionability": actionability or ("medium" if required else "low"),
+        "region_validity_label": "cryoatom_stage_gnnrl_inference_candidate",
+        "region_severity_score": f"{severity:.6f}",
+        "region_confidence_score": f"{confidence:.6f}",
+        "region_priority_score": f"{(severity * confidence):.6f}",
+        "map_support_class": infer_map_support(row),
+        "qc_gate_repairability_status": "required_cleanup" if required else "optional_polish",
+        "qc_gate_actionability_class": "no_op_still_problematic" if required else "stable_acceptable",
+        "has_positive_action": "false",
+        "ready_for_stage2_flag": "true",
+        "stage1_mask_unresolved_region_flag": "false",
+        "localpostqc_selected_action": "",
+        "localpostqc_release_class": "cryoatom_inference_unlabeled",
+        "consolidated_region_outcome_label": "cryoatom_inference_unlabeled",
+        "before_bad_count": f"{estimate_bad_count(row):.6f}",
+        "after_bad_count": "",
+        "before_missing_backbone_atom_count": row.get("missing_backbone_atom_count", "") or "0",
+        "after_missing_backbone_atom_count": "",
+        "target_moved_gt_0p1_frac": "0",
+        "target_mean_disp": "0",
+        "target_max_disp": "0",
+        "stage2_need_level": "required_cleanup" if required else "optional_polish",
+        "stage2_acceptance_status": "no_op_still_problematic" if required else "stable_acceptable",
+        "stage3_region_final_status": "cryoatom_inference_unlabeled",
+        "stage3_acceptance_status": "no_op_still_problematic" if required else "stable_acceptable",
+        "action_count": "",
+        "positive_action_count": "",
+        "label_source": "cryoatom_stage123_sequential_gnnrl_inference",
+        "graph_path": str(graph_path),
+    }
+
+
+def estimate_bad_count(row: Mapping[str, object]) -> float:
+    length = max(1.0, safe_float(row.get("region_length"), 1.0))
+    geom = safe_float(row.get("geometry_outlier_density"), 0.0)
+    bb = safe_float(row.get("mean_backbone_dev"), 0.0)
+    sc = safe_float(row.get("mean_sidechain_dev"), 0.0)
+    return max(0.0, geom * length) + (1.0 if bb >= 2.0 else 0.0) + (0.5 if sc >= 3.0 else 0.0)
+
+
+def stage2_subtype(row: Mapping[str, object]) -> str | None:
+    dom = str(row.get("dominant_error_type") or "")
+    length = safe_int(row.get("region_length"), 1)
+    gap_count = safe_int(row.get("gap_count"), 0)
+    bb = safe_float(row.get("mean_backbone_dev"), 0.0)
+    geom = safe_float(row.get("geometry_outlier_density"), 0.0)
+    if length > 12:
+        return None
+    if gap_count > 0 and dom in {"sidechain_packing_like", "mixed", "backbone_tracing_like"}:
+        return "gap_insert_backbone_pose_cleanup"
+    if dom in {"backbone_tracing_like", "mixed"} and (bb >= 1.5 or geom >= 0.20):
+        return "short_torsion_window_like"
+    return None
+
+
+def stage3_subtype(row: Mapping[str, object]) -> str | None:
+    dom = str(row.get("dominant_error_type") or "")
+    length = safe_int(row.get("region_length"), 1)
+    if length > 8:
+        return None
+    sc = safe_float(row.get("mean_sidechain_dev"), 0.0)
+    bb = safe_float(row.get("mean_backbone_dev"), 0.0)
+    geom = safe_float(row.get("geometry_outlier_density"), 0.0)
+    gap_count = safe_int(row.get("gap_count"), 0)
+    if gap_count > 0 and dom in {"sidechain_packing_like", "mixed"}:
+        return "gap_insert_sidechain_rotamer_cleanup"
+    if dom == "sidechain_packing_like":
+        return "sidechain_clash_pose_like" if geom >= 0.25 else "sidechain_rotamer_like"
+    if dom == "mixed" and sc >= max(bb, 1.5):
+        return "sidechain_clash_pose_like" if geom >= 0.20 else "sidechain_rotamer_like"
+    return None
+
+
+def stage2_features(row: Mapping[str, object]) -> list[float]:
+    subtype = str(row.get("level2_error_subtype") or "")
+    need = str(row.get("qc_gate_repairability_status") or "")
+    release = str(row.get("map_support_class") or "")
+    length = max(1.0, safe_float(row.get("region_length"), 1.0))
+    return [
+        min(length, 30.0) / 30.0,
+        safe_float(row.get("region_severity_score")),
+        safe_float(row.get("region_confidence_score"), 0.5),
+        1.0 if "gap_insert" in subtype else 0.0,
+        1.0 if "torsion" in subtype else 0.0,
+        1.0 if "peptide" in subtype else 0.0,
+        1.0 if need == "required_cleanup" else 0.0,
+        1.0 if need == "optional_polish" else 0.0,
+        1.0 if "high_confidence" in release else 0.0,
+        1.0 if "low_confidence" in release else 0.0,
+        safe_float(row.get("before_bad_count")),
+        safe_float(row.get("before_missing_backbone_atom_count")),
+        safe_float(row.get("target_moved_gt_0p1_frac")),
+        safe_float(row.get("target_mean_disp")),
+        safe_float(row.get("target_max_disp")),
+    ]
+
+
+def stage3_features(row: Mapping[str, object]) -> list[float]:
+    subtype = str(row.get("level2_error_subtype") or "")
+    need = str(row.get("qc_gate_repairability_status") or "")
+    status = str(row.get("stage3_region_final_status") or "")
+    release = str(row.get("map_support_class") or "")
+    length = max(1.0, safe_float(row.get("region_length"), 1.0))
+    return [
+        min(length, 30.0) / 30.0,
+        safe_float(row.get("region_severity_score")),
+        safe_float(row.get("region_confidence_score"), 0.55),
+        1.0 if "sidechain_rotamer" in subtype else 0.0,
+        1.0 if "sidechain_clash" in subtype else 0.0,
+        1.0 if "gap_insert" in subtype else 0.0,
+        1.0 if need == "required_cleanup" else 0.0,
+        1.0 if need == "optional_polish" else 0.0,
+        1.0 if "POSITIVE" in status else 0.0,
+        1.0 if "ROLLBACK" in status or "UNRESOLVED" in status else 0.0,
+        1.0 if "PREFLIGHT" in status else 0.0,
+        1.0 if "high" in release else 0.0,
+        1.0 if "low" in release else 0.0,
+        safe_float(row.get("action_count")) / 5.0,
+        safe_float(row.get("positive_action_count")) / 5.0,
+    ]
+
+
+def make_graph(row: Mapping[str, object], path: Path, stage: str) -> None:
+    base = torch.tensor(stage2_features(row) if stage == "stage2" else stage3_features(row), dtype=torch.float32)
+    node_roles = torch.eye(3, dtype=torch.float32)
+    x = torch.cat([base.repeat(3, 1), node_roles], dim=1)
+    edge_index = torch.tensor(
+        [[0, 1, 1, 2, 0, 2, 1, 0, 2, 1], [1, 0, 2, 1, 2, 0, 0, 1, 1, 2]],
+        dtype=torch.long,
+    )
+    edge_attr = torch.tensor(
+        [
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=torch.float32,
+    )
+    if stage == "stage2":
+        graph_attr = torch.tensor(
+            [
+                safe_float(row.get("region_severity_score")),
+                safe_float(row.get("region_confidence_score"), 0.5),
+                safe_float(row.get("before_bad_count")),
+                safe_float(row.get("after_bad_count")),
+                safe_float(row.get("before_missing_backbone_atom_count")),
+                safe_float(row.get("after_missing_backbone_atom_count")),
+                safe_float(row.get("target_moved_gt_0p1_frac")),
+                safe_float(row.get("target_mean_disp")),
+                1.0 if str(row.get("stage2_need_level")) == "required_cleanup" else 0.0,
+                1.0
+                if str(row.get("stage2_acceptance_status"))
+                in {"stable_acceptable", "touched_stable_acceptable", "no_op_but_acceptable"}
+                else 0.0,
+            ],
+            dtype=torch.float32,
+        )
+    else:
+        graph_attr = torch.tensor(
+            [
+                safe_float(row.get("region_severity_score")),
+                safe_float(row.get("region_confidence_score"), 0.55),
+                safe_float(row.get("region_length")) / 30.0,
+                safe_float(row.get("action_count")) / 5.0,
+                safe_float(row.get("positive_action_count")) / 5.0,
+                1.0 if str(row.get("qc_gate_repairability_status")) == "required_cleanup" else 0.0,
+                1.0 if str(row.get("qc_gate_actionability_class")) in {"stable_acceptable", "no_op_but_acceptable"} else 0.0,
+                1.0 if str(row.get("stage3_region_final_status")).endswith("POSITIVE") else 0.0,
+                1.0 if "ROLLBACK" in str(row.get("stage3_region_final_status")) else 0.0,
+                1.0 if "PREFLIGHT" in str(row.get("stage3_region_final_status")) else 0.0,
+            ],
+            dtype=torch.float32,
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"x": x, "edge_index": edge_index, "edge_attr": edge_attr, "graph_attr": graph_attr}, path)
+
+
+def make_action_rows(region_rows: list[dict[str, object]], manifest_by_mode: dict[tuple[str, str], dict[str, str]], stage: str) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    actions = STAGE2_ACTIONS if stage == "stage2" else STAGE3_ACTIONS
+    for region in region_rows:
+        manifest = manifest_by_mode.get(key2(region), {})
+        has_af = bool(str(manifest.get("AF_model_path") or "").strip())
+        with_seq = "with_sequence" in str(region.get("init_mode", ""))
+        for action in actions:
+            legal = True
+            reason = ""
+            if stage == "stage2":
+                subtype = str(region.get("level2_error_subtype", ""))
+                length = safe_int(region.get("region_length"), 0)
+                if action == "BACKBONE_ONLY_RSR" and not ("short_torsion" in subtype and 1 <= length <= 8):
+                    legal = False
+                    reason = "backbone_only_rsr_short_torsion_len_le8_only"
+                if action == "COOT_LOCAL_RSR" and not ("gap_insert" in subtype and 1 <= length <= 12):
+                    legal = False
+                    reason = "coot_local_rsr_gap_insert_len_le12_only"
+                if action == "ANCHOR_LOCKED_BACKBONE_IDEALIZE" and not ("gap_insert" in subtype and 9 <= length <= 12):
+                    legal = False
+                    reason = "anchor_locked_gap_insert_len_9_12_only"
+                if action == "BACKBONE_GEOMETRY_CLEANUP" and not (1 <= length <= 12):
+                    legal = False
+                    reason = "backbone_geometry_cleanup_len_le12_only"
+            if stage == "stage3" and action == "REFERENCE_GUIDED_SIDECHAIN_COMPLETE_LOWCONF" and not has_af:
+                legal = False
+                reason = "missing_reference"
+            if stage == "stage3" and action == "SIDECHAIN_COMPLETE_FROM_SEQUENCE" and not with_seq:
+                legal = False
+                reason = "missing_sequence"
+            if stage == "stage3" and action == "SELF_TEMPLATE_SIDECHAIN_COMPLETE_LOWCONF":
+                legal = False
+                reason = "self_template_reserved_for_rescue_only"
+            rows.append(
+                {
+                    "sample_id": region.get("sample_id", ""),
+                    "init_mode": region.get("init_mode", ""),
+                    "region_id": region.get("region_id", ""),
+                    "split": "cryoatom_inference",
+                    "dominant_error_type": region.get("dominant_error_type", ""),
+                    "level1_error_type": region.get("level1_error_type", ""),
+                    "level2_error_subtype": region.get("level2_error_subtype", ""),
+                    "map_support_class": region.get("map_support_class", ""),
+                    "graph_path": region.get("graph_path", ""),
+                    "action_name": action,
+                    "action_legal_flag": "true" if legal else "false",
+                    "action_block_reason": reason,
+                    "expected_gain": "0",
+                    "expected_risk": "0",
+                    "action_score_target": "0",
+                    "q_target": "0",
+                    "reward": "0",
+                    "best_action_flag": "false",
+                    "region_best_action_name": "",
+                    "training_label": "cryoatom_inference_unlabeled",
+                    "deployable_outcome": "cryoatom_inference_unlabeled",
+                    "reward_class": "cryoatom_inference_unlabeled",
+                    "repairability_status": region.get("qc_gate_repairability_status", ""),
+                    "action_output_dir": "",
+                    "target_touched": "",
+                    "touch_class": "",
+                    "label_source": "cryoatom_stage123_sequential_gnnrl_inference",
+                    "sample_weight": "1",
+                    "region_length": region.get("region_length", ""),
+                }
+            )
+    return rows
+
+
+def build(args: argparse.Namespace) -> dict[str, object]:
+    quality_root = args.quality_root
+    output_root = args.output_root / args.stage
+    graph_dir = output_root / "graph_cache" / "graphs"
+    manifest_by_mode = manifest_lookup(quality_root)
+    current_models = stage1_model_lookup(args.stage1_final_root)
+    regions_raw = read_tsv(quality_root / "region_candidates.tsv")
+
+    rows: list[dict[str, object]] = []
+    skipped = Counter()
+    for raw in regions_raw:
+        if key2(raw) not in current_models:
+            skipped["not_in_stage1_final_model_set"] += 1
+            continue
+        subtype = stage2_subtype(raw) if args.stage == "stage2" else stage3_subtype(raw)
+        if subtype is None:
+            skipped["not_stage_candidate"] += 1
+            continue
+        graph_path = graph_dir / f"{token(key3(raw))}.pt"
+        row = region_common(raw, graph_path, args.stage, subtype)
+        if args.stage == "stage3":
+            # Fill Stage3 graph features with the legal action panel size.
+            action_count = 0
+            positive_count = 0
+            for action in STAGE3_ACTIONS:
+                if action == "REFERENCE_GUIDED_SIDECHAIN_COMPLETE_LOWCONF" and not manifest_by_mode.get(key2(raw), {}).get("AF_model_path"):
+                    continue
+                if action == "SELF_TEMPLATE_SIDECHAIN_COMPLETE_LOWCONF":
+                    continue
+                action_count += 1
+            row["action_count"] = action_count
+            row["positive_action_count"] = positive_count
+        make_graph(row, graph_path, args.stage)
+        rows.append(row)
+    actions = make_action_rows(rows, manifest_by_mode, args.stage)
+
+    write_tsv(output_root / "stage1_region_train.tsv", rows)
+    write_tsv(output_root / "stage1_action_train.tsv", actions)
+    write_tsv(
+        output_root / "cryoatom_stage_current_models.tsv",
+        [
+            {
+                "sample_id": sample_id,
+                "init_mode": init_mode,
+                "stage_current_model_path": path,
+                "stage_current_model_source": "stage1_final_allgap_repaired_model",
+            }
+            for (sample_id, init_mode), path in sorted(current_models.items())
+        ],
+    )
+    summary = {
+        "stage": args.stage,
+        "quality_root": str(quality_root),
+        "stage1_final_root": str(args.stage1_final_root),
+        "output_root": str(output_root),
+        "stage1_final_sample_modes": len(current_models),
+        "raw_region_rows": len(regions_raw),
+        "region_rows": len(rows),
+        "action_rows": len(actions),
+        "skipped": dict(skipped),
+        "subtype_counts": dict(Counter(str(row.get("level2_error_subtype", "")) for row in rows)),
+        "dominant_error_counts": dict(Counter(str(row.get("dominant_error_type", "")) for row in rows)),
+        "action_counts": dict(Counter(str(row.get("action_name", "")) for row in actions)),
+        "legal_action_counts": dict(Counter(str(row.get("action_name", "")) for row in actions if str(row.get("action_legal_flag")) == "true")),
+        "sample_modes_with_regions": len({key2(row) for row in rows}),
+    }
+    write_json(output_root / "cryoatom_inference_workspace_summary.json", summary)
+    return summary
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--quality-root", type=Path, required=True)
+    parser.add_argument("--stage1-final-root", type=Path, required=True)
+    parser.add_argument("--output-root", type=Path, required=True)
+    parser.add_argument("--stage", choices=["stage2", "stage3"], required=True)
+    return parser.parse_args()
+
+
+def main() -> int:
+    summary = build(parse_args())
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

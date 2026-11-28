@@ -1,0 +1,108 @@
+"""Stage and validate experimental inputs before permitting ModelAngelo."""
+import hashlib
+import math
+import os
+from pathlib import Path
+import socket
+import struct
+import sys
+
+import numpy as np
+
+from intake import ROOT, decompress, fetch, header, read, save, sha
+from prepare_historical import checked
+
+
+def payload(path, grid):
+    with path.open('rb') as f:
+        head=f.read(1024)
+        ext=struct.unpack_from('<i',head,92)[0]
+        f.seek(1024+ext)
+        h=hashlib.sha256()
+        lo,hi=math.inf,-math.inf
+        count=0
+        for block in iter(lambda:f.read(8 << 20),b''):
+            v=np.frombuffer(block,dtype='<f4')
+            if not np.isfinite(v).all():
+                raise ValueError('Nonfinite voxels: '+path.name)
+            lo=min(lo,float(v.min())); hi=max(hi,float(v.max()))
+            count+=len(v); h.update(block)
+    if count != math.prod(grid['dims']) or not lo < hi:
+        raise ValueError('Degenerate map payload: '+path.name)
+    return h.hexdigest()
+
+
+def main(index):
+    if not os.getenv('SLURM_JOB_ID') or not socket.gethostname().startswith('cnode'):
+        raise RuntimeError('Requires cnode allocation')
+    plan=read(ROOT/'SUBMISSION.json')
+    lock=read(checked(ROOT/'ARCHIVED_SOURCE_LOCK.json',plan['source_sha256']))
+    for n in ('intake18.py','intake.py','cohort.json','SHORTLIST.json'):
+        checked(ROOT/n,lock['input_files'][n])
+    spec=read(ROOT/'cohort.json')[index]
+    pdb,emd=spec['pdb'],spec['emd']
+    work=ROOT/'inputs'/pdb
+    if (work/'READY.json').is_file():
+        raise RuntimeError('Existing intake must not be duplicated')
+    work.mkdir(parents=True,exist_ok=True)
+    sample=ROOT/'samples'/f'EMD_{emd}__PDB_{pdb.lower()}'
+    info=read(fetch('https://data.rcsb.org/rest/v1/core/entry/'+pdb,work/'RCSB.json'))
+    em=read(fetch('https://www.ebi.ac.uk/emdb/api/entry/EMD-'+emd,work/'EMDB.json'))
+    ids=info['rcsb_entry_container_identifiers']
+    if (info['rcsb_accession_info']['initial_release_date'][:10]!=spec['release'] or
+        spec['resolution'] not in info['rcsb_entry_info']['resolution_combined'] or
+        ids['emdb_ids']!=['EMD-'+emd]):
+        raise ValueError('Archive identity changed since selection')
+    chains={}
+    metadata=[]
+    for n in ids['polymer_entity_ids']:
+        path=fetch(f'https://data.rcsb.org/rest/v1/core/polymer_entity/{pdb}/{n}',work/f'ENTITY_{n}.json')
+        metadata.append(path)
+        v=read(path); p=v['entity_poly']; a=v['rcsb_polymer_entity_container_identifiers']['auth_asym_ids']
+        seq=''.join(p['pdbx_seq_one_letter_code_can'].split()).upper()
+        if (p['type']!='polypeptide(L)' or len(a)!=1 or len(a[0])!=1 or not a[0].isalnum() or
+            not seq.isascii() or not seq.isalpha() or a[0] in chains):
+            raise ValueError('Unsupported polymer/author-chain inventory')
+        chains[a[0]]=dict(entity=n,sequence=seq)
+    if (len(chains)!=spec['chains'] or len({v['sequence'] for v in chains.values()})!=len(chains) or
+        sorted(hashlib.sha256(v['sequence'].encode()).hexdigest() for v in chains.values())!=spec['sequence_hashes']):
+        raise ValueError('Construct inventory changed since selection')
+    fasta=sample/'rcsb'/f'{pdb.lower()}_protein.fasta'
+    fasta.parent.mkdir(parents=True,exist_ok=True)
+    fasta.write_text(''.join(f'>{pdb}_{r["entity"]}|Chain {c}|construct\n{r["sequence"]}\n'
+                             for c,r in sorted(chains.items())),encoding='ascii')
+    halves=sorted(x['file'] for x in em['interpretation']['half_map_list']['half_map'])
+    if len(set(halves))!=2 or len(halves)!=2 or em['map']['file'] in halves:
+        raise ValueError('Expected an explicit distinct experimental half-map pair')
+    names=dict(full=em['map']['file'],half1=halves[0],half2=halves[1])
+    base=f'https://ftp.ebi.ac.uk/pub/databases/emdb/structures/EMD-{emd}'
+    urls={k:f'{base}/{"map" if k=="full" else "other"}/{v}' for k,v in names.items()}
+    if set(urls.values())!={spec['full'],spec['half1'],spec['half2']}:
+        raise ValueError('Map filenames changed since selection')
+    compressed={k:fetch(v,work/names[k]) for k,v in urls.items()}
+    maps={k:decompress(v) for k,v in compressed.items()}
+    grids={k:header(p) for k,p in maps.items()}
+    if any(g!=grids['full'] for g in grids.values()):
+        raise ValueError('Full and half maps have different physical grids')
+    digests={k:payload(p,grids[k]) for k,p in maps.items()}
+    if len(set(digests.values()))!=3:
+        raise ValueError('Duplicate experimental map voxel payloads')
+    hashes={str(p):sha(p) for p in [fasta,*metadata,*compressed.values(),*maps.values()]}
+    emdb=sample/'emdb'
+    emdb.mkdir(exist_ok=True)
+    (emdb/f'emd_{emd}.map.gz').symlink_to(compressed['full'])
+    save(work/'READY.json',dict(status='ready',pdb=pdb,emd=emd,fasta=str(fasta),grid=grids['full'],
+         maps={k:str(p) for k,p in maps.items()},map_urls=urls,voxel_sha256=digests,
+         compressed={k:str(p) for k,p in compressed.items()},hashes=hashes,runtime_gold_used=False))
+
+
+if __name__=='__main__':
+    idx=int(sys.argv[1])
+    try:
+        main(idx)
+    except Exception as e:
+        key=read(ROOT/'cohort.json')[idx]['pdb']
+        p=ROOT/'inputs'/key
+        p.mkdir(parents=True,exist_ok=True)
+        save(p/'ERROR.json',dict(status='technical_hold',phase='intake',reason=str(e)))
+        raise

@@ -1,0 +1,32 @@
+{
+  "subtype": {
+    "<unk>": 0,
+    "<missing_subtype>": 1,
+    "gap_insert_sidechain_rotamer_cleanup": 2,
+    "sidechain_clash_pose_like": 3,
+    "sidechain_rotamer_like": 4
+  },
+  "need": {
+    "<unk>": 0,
+    "not_applicable_preflight_blocked": 1,
+    "optional_polish": 2,
+    "required_cleanup": 3
+  },
+  "acceptance": {
+    "<unk>": 0,
+    "improved_accept": 1,
+    "not_executed_preflight_blocked": 2,
+    "rollback_worse": 3,
+    "stable_acceptable": 4
+  },
+  "action": {
+    "<unk>": 0,
+    "SKIP_STAGE3_STABLE_ACCEPT": 1,
+    "CLASH_AWARE_ROTAMER_REPACK": 2,
+    "REFERENCE_GUIDED_SIDECHAIN_COMPLETE_LOWCONF": 3,
+    "SELF_TEMPLATE_SIDECHAIN_COMPLETE_LOWCONF": 4,
+    "SIDECHAIN_COMPLETE_FROM_SEQUENCE": 5,
+    "SIDECHAIN_GEOMETRY_REGULARIZE": 6,
+    "SIDECHAIN_ROTAMER_FIX": 7
+  }
+}

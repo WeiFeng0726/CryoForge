@@ -1,0 +1,612 @@
+#!/usr/bin/env python3
+import argparse
+import gzip
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path, PureWindowsPath
+from typing import Dict, List, Optional
+
+
+BACKEND_CAPABILITIES = {
+    "model_angelo": {
+        "modes": {"de_novo_with_sequence", "de_novo_without_sequence"},
+        "description": "ModelAngelo build workflows. Supports sequence-driven build and build_no_seq.",
+    },
+    "cryoatom": {
+        "modes": {"de_novo_with_sequence", "de_novo_without_sequence", "reference_guided", "hybrid_seq_reference"},
+        "description": "CryoAtom adapter workflow. The actual CryoAtom command is supplied through backend_options.command_template and its output is normalized for the agent pipeline.",
+    },
+    "phenix_map_to_model": {
+        "modes": {"de_novo_with_sequence", "reference_guided", "hybrid_seq_reference"},
+        "description": "Legacy Phenix map_to_model workflow. Kept for compatibility and de novo Phenix experiments.",
+    },
+    "phenix_dock_refine": {
+        "modes": {"reference_guided", "hybrid_seq_reference"},
+        "description": "Default guided workflow: Phenix dock_in_map followed by real_space_refine.",
+    },
+}
+
+
+def load_json(path: Path) -> Dict:
+    with path.open("r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def dump_json(path: Path, payload: Dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, ensure_ascii=False)
+
+
+def normalize_host_path(value: Optional[str], base_dir: Optional[Path] = None) -> Optional[Path]:
+    if not value:
+        return None
+    path = Path(value).expanduser()
+    if not path.is_absolute() and base_dir is not None:
+        path = base_dir / path
+    return path.resolve()
+
+
+def windows_path_to_wsl(path: Path) -> str:
+    text = str(path)
+    if text.startswith("/mnt/"):
+        return text
+    if text.startswith("\\\\wsl$\\"):
+        raise ValueError(f"UNC WSL path is not supported for runtime conversion: {text}")
+
+    pure = PureWindowsPath(text)
+    drive = pure.drive.rstrip(":").lower()
+    if drive:
+        tail = "/".join(pure.parts[1:])
+        return f"/mnt/{drive}/{tail}"
+    return text.replace("\\", "/")
+
+
+def infer_mode(request: Dict) -> str:
+    explicit_mode = request.get("mode", "auto")
+    if explicit_mode and explicit_mode != "auto":
+        return explicit_mode
+
+    has_reference = bool(request.get("reference_model"))
+    has_sequence = bool(
+        request.get("protein_fasta")
+        or request.get("rna_fasta")
+        or request.get("dna_fasta")
+    )
+
+    if has_reference and has_sequence:
+        return "hybrid_seq_reference"
+    if has_reference:
+        return "reference_guided"
+    if has_sequence:
+        return "de_novo_with_sequence"
+    return "de_novo_without_sequence"
+
+
+def runtime_block(request: Dict) -> Dict:
+    runtime = request.get("runtime")
+    if isinstance(runtime, dict):
+        return runtime
+    if isinstance(runtime, str):
+        return {"kind": runtime}
+    return {"kind": "wsl"}
+
+
+@dataclass
+class RuntimeConfig:
+    kind: str
+    distribution: Optional[str]
+    activation: Optional[str]
+
+    @classmethod
+    def from_request(cls, request: Dict) -> "RuntimeConfig":
+        runtime = runtime_block(request)
+        return cls(
+            kind=runtime.get("kind", "wsl"),
+            distribution=runtime.get("distribution"),
+            activation=runtime.get("activation"),
+        )
+
+
+def run_command(
+    command: List[str],
+    runtime: RuntimeConfig,
+    cwd: Optional[Path] = None,
+    stdout_path: Optional[Path] = None,
+    stderr_path: Optional[Path] = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess:
+    if runtime.kind == "wsl":
+        shell_cmd = " ".join(shlex.quote(part) for part in command)
+        if runtime.activation:
+            shell_cmd = runtime.activation + " && " + shell_cmd
+
+        final = ["wsl"]
+        if runtime.distribution:
+            final += ["-d", runtime.distribution]
+        final += ["bash", "-lc", shell_cmd]
+        launch_cwd = str(cwd) if cwd else None
+    elif runtime.kind in {"local", "server"}:
+        if runtime.activation:
+            shell_cmd = " ".join(shlex.quote(part) for part in command)
+            shell_cmd = runtime.activation + " && " + shell_cmd
+            final = ["bash", "-lc", shell_cmd]
+        else:
+            final = command
+        launch_cwd = str(cwd) if cwd else None
+    elif runtime.kind == "shell":
+        shell_cmd = " ".join(shlex.quote(part) for part in command)
+        if runtime.activation:
+            shell_cmd = runtime.activation + " && " + shell_cmd
+        final = ["bash", "-lc", shell_cmd]
+        launch_cwd = str(cwd) if cwd else None
+    else:
+        raise ValueError(f"Unsupported runtime kind: {runtime.kind}")
+
+    stdout_handle = open(stdout_path, "w", encoding="utf-8") if stdout_path else subprocess.PIPE
+    stderr_handle = open(stderr_path, "w", encoding="utf-8") if stderr_path else subprocess.PIPE
+    try:
+        result = subprocess.run(final, cwd=launch_cwd, stdout=stdout_handle, stderr=stderr_handle, text=True)
+    finally:
+        if stdout_path:
+            stdout_handle.close()
+        if stderr_path:
+            stderr_handle.close()
+
+    if check and result.returncode != 0:
+        raise RuntimeError(
+            f"Command failed with exit code {result.returncode}: {' '.join(command)}"
+        )
+    return result
+
+
+def command_exists(command_name: str, runtime: RuntimeConfig) -> bool:
+    if runtime.kind == "wsl":
+        shell_cmd = f"command -v {shlex.quote(command_name)} >/dev/null 2>&1"
+        if runtime.activation:
+            shell_cmd = runtime.activation + " && " + shell_cmd
+        final = ["wsl"]
+        if runtime.distribution:
+            final += ["-d", runtime.distribution]
+        final += ["bash", "-lc", shell_cmd]
+        return subprocess.run(final).returncode == 0
+
+    if runtime.kind in {"local", "server", "shell"} and runtime.activation:
+        shell_cmd = runtime.activation + f" && command -v {shlex.quote(command_name)} >/dev/null 2>&1"
+        return subprocess.run(["bash", "-lc", shell_cmd]).returncode == 0
+
+    return shutil.which(command_name) is not None
+
+
+def select_backend(request: Dict, mode: str, runtime: RuntimeConfig) -> str:
+    explicit = request.get("backend", "auto")
+    if explicit != "auto":
+        return explicit
+
+    if mode in BACKEND_CAPABILITIES["model_angelo"]["modes"] and command_exists("model_angelo", runtime):
+        return "model_angelo"
+
+    if mode in BACKEND_CAPABILITIES["cryoatom"]["modes"] and command_exists("cryoatom", runtime):
+        return "cryoatom"
+
+    if mode in BACKEND_CAPABILITIES["phenix_dock_refine"]["modes"]:
+        helper_script = request.get(
+            "dock_refine_helper_script",
+            str((Path(__file__).resolve().parent / "run_phenix_dock_refine.py")),
+        )
+        if command_exists("phenix.dock_in_map", runtime) and command_exists("phenix.real_space_refine", runtime):
+            helper_ok = runtime.kind == "wsl" or Path(helper_script).exists()
+            if helper_ok:
+                return "phenix_dock_refine"
+
+    if mode in BACKEND_CAPABILITIES["phenix_map_to_model"]["modes"] and command_exists("phenix.map_to_model", runtime):
+        return "phenix_map_to_model"
+
+    availability = {
+        "model_angelo": command_exists("model_angelo", runtime),
+        "cryoatom": command_exists("cryoatom", runtime),
+        "phenix.dock_in_map": command_exists("phenix.dock_in_map", runtime),
+        "phenix.real_space_refine": command_exists("phenix.real_space_refine", runtime),
+        "phenix.map_to_model": command_exists("phenix.map_to_model", runtime),
+    }
+    raise RuntimeError(
+        "Could not auto-select an initial-model backend. "
+        f"mode={mode}, availability={availability}. "
+        "Current script can run ModelAngelo for sequence-driven and no-sequence de novo builds, "
+        "uses dock_in_map + real_space_refine by default for reference-guided runs, "
+        "and falls back to legacy map_to_model only when required executables are unavailable."
+    )
+
+
+def ensure_decompressed(source: Path, destination_dir: Path) -> Path:
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    if source.suffix != ".gz":
+        return source
+
+    base = source.with_suffix("")
+    if base.suffix in {".map", ".mrc", ".ccp4"}:
+        decompressed = destination_dir / (base.stem + ".mrc")
+    else:
+        decompressed = destination_dir / base.name
+
+    if decompressed.exists() and decompressed.stat().st_size > 0:
+        return decompressed
+
+    with gzip.open(source, "rb") as in_handle, decompressed.open("wb") as out_handle:
+        shutil.copyfileobj(in_handle, out_handle)
+    return decompressed
+
+
+def prepare_paths(request: Dict, output_dir: Path, request_base_dir: Optional[Path] = None) -> Dict[str, Optional[Path]]:
+    prepared_inputs = output_dir / "prepared_inputs"
+    prepared_inputs.mkdir(parents=True, exist_ok=True)
+
+    map_path = normalize_host_path(request.get("map_path"), request_base_dir)
+    if not map_path or not map_path.exists():
+        raise FileNotFoundError(f"Map file not found: {request.get('map_path')}")
+
+    prepared_map_path = ensure_decompressed(map_path, prepared_inputs / "map")
+
+    resolved = {
+        "map_path": map_path,
+        "prepared_map_path": prepared_map_path,
+        "protein_fasta": normalize_host_path(request.get("protein_fasta"), request_base_dir),
+        "rna_fasta": normalize_host_path(request.get("rna_fasta"), request_base_dir),
+        "dna_fasta": normalize_host_path(request.get("dna_fasta"), request_base_dir),
+        "reference_model": normalize_host_path(request.get("reference_model"), request_base_dir),
+        "mask_path": normalize_host_path(request.get("mask_path"), request_base_dir),
+    }
+
+    for key in ["protein_fasta", "rna_fasta", "dna_fasta", "reference_model", "mask_path"]:
+        path = resolved[key]
+        if path and not path.exists():
+            raise FileNotFoundError(f"{key} not found: {path}")
+
+    return resolved
+
+
+def to_runtime_path(path: Optional[Path], runtime: RuntimeConfig) -> Optional[str]:
+    if path is None:
+        return None
+    if runtime.kind == "wsl":
+        return windows_path_to_wsl(path)
+    return str(path)
+
+
+def build_command(
+    backend: str,
+    request: Dict,
+    mode: str,
+    runtime: RuntimeConfig,
+    paths: Dict[str, Optional[Path]],
+    output_dir: Path,
+) -> Dict[str, object]:
+    backend_options = request.get("backend_options", {})
+    backend_output_dir = output_dir / "backend_output"
+    backend_output_dir.mkdir(parents=True, exist_ok=True)
+
+    map_arg = to_runtime_path(paths["prepared_map_path"], runtime)
+    protein_fasta = to_runtime_path(paths["protein_fasta"], runtime)
+    rna_fasta = to_runtime_path(paths["rna_fasta"], runtime)
+    dna_fasta = to_runtime_path(paths["dna_fasta"], runtime)
+    reference_model = to_runtime_path(paths["reference_model"], runtime)
+    mask_path = to_runtime_path(paths["mask_path"], runtime)
+    runtime_output_dir = to_runtime_path(backend_output_dir, runtime)
+
+    if backend == "model_angelo":
+        if mode == "de_novo_with_sequence":
+            if not protein_fasta:
+                raise RuntimeError(
+                    "ModelAngelo sequence-driven mode requires protein_fasta. "
+                    "If you currently only have a map, use de_novo_without_sequence."
+                )
+
+            command = [
+                "model_angelo",
+                "build",
+                "--volume-path",
+                map_arg,
+                "--protein-fasta",
+                protein_fasta,
+                "--output-dir",
+                runtime_output_dir,
+            ]
+
+            if rna_fasta:
+                command += ["--rna-fasta", rna_fasta]
+            if dna_fasta:
+                command += ["--dna-fasta", dna_fasta]
+        elif mode == "de_novo_without_sequence":
+            command = [
+                "model_angelo",
+                "build_no_seq",
+                "--volume-path",
+                map_arg,
+                "--output-dir",
+                runtime_output_dir,
+            ]
+        else:
+            raise RuntimeError(
+                f"ModelAngelo does not support mode={mode}. "
+                "Use it for de_novo_with_sequence or de_novo_without_sequence."
+            )
+
+        if mask_path:
+            command += ["--mask-path", mask_path]
+        if backend_options.get("device") is not None:
+            command += ["--device", str(backend_options["device"])]
+        if backend_options.get("model_bundle_name"):
+            command += ["--model-bundle-name", str(backend_options["model_bundle_name"])]
+        if backend_options.get("model_bundle_path"):
+            command += ["--model-bundle-path", str(backend_options["model_bundle_path"])]
+        if backend_options.get("keep_intermediate_results"):
+            command.append("--keep-intermediate-results")
+
+        final_model = backend_output_dir / (backend_output_dir.name + ".cif")
+        return {
+            "command": command,
+            "backend_output_dir": backend_output_dir,
+            "expected_final_model": final_model,
+        }
+
+    if backend == "cryoatom":
+        adapter_script = backend_options.get(
+            "adapter_script",
+            str((Path(__file__).resolve().parent / "run_cryoatom_adapter.py")),
+        )
+        command_template = backend_options.get("command_template", "")
+        executable = backend_options.get("executable", "")
+        command = [
+            "python3",
+            adapter_script,
+            "--map",
+            map_arg,
+            "--output-dir",
+            runtime_output_dir,
+        ]
+        if protein_fasta:
+            command += ["--protein-fasta", protein_fasta]
+        if rna_fasta:
+            command += ["--rna-fasta", rna_fasta]
+        if dna_fasta:
+            command += ["--dna-fasta", dna_fasta]
+        if reference_model:
+            command += ["--reference-model", reference_model]
+        if mask_path:
+            command += ["--mask", mask_path]
+        if request.get("resolution_angstrom"):
+            command += ["--resolution", str(request["resolution_angstrom"])]
+        if command_template:
+            command += ["--command-template", str(command_template)]
+        if executable:
+            command += ["--executable", str(executable)]
+        for pattern in backend_options.get("output_model_patterns", []):
+            command += ["--output-model-pattern", str(pattern)]
+        if backend_options.get("copy_standard_model", True):
+            command.append("--copy-standard-model")
+
+        final_model = backend_output_dir / "backend_output.cif"
+        return {
+            "command": command,
+            "backend_output_dir": backend_output_dir,
+            "expected_final_model": final_model,
+        }
+
+    if backend == "phenix_map_to_model":
+        command = ["phenix.map_to_model", f"input_files.map_file={map_arg}"]
+
+        if protein_fasta:
+            command.append(f"input_files.seq_file={protein_fasta}")
+        if request.get("resolution_angstrom"):
+            command.append(f"crystal_info.resolution={request['resolution_angstrom']}")
+        if reference_model:
+            command.append(f"input_files.model_file={reference_model}")
+            command.append("input_files.include_starting_model=True")
+        if mask_path:
+            command.append(f"map_modification.soft_mask={mask_path}")
+        if request.get("job_name"):
+            command.append(
+                f"output_files.output_directory={to_runtime_path(backend_output_dir, runtime)}"
+            )
+
+        final_model = backend_output_dir / "output_model.cif"
+        return {
+            "command": command,
+            "backend_output_dir": backend_output_dir,
+            "expected_final_model": final_model,
+        }
+
+    if backend == "phenix_dock_refine":
+        if not reference_model:
+            raise RuntimeError(
+                "phenix_dock_refine requires reference_model. "
+                "Provide AFDB preferred_reference.pdb or another starting model."
+            )
+
+        helper_script = request.get(
+            "dock_refine_helper_script",
+            str((Path(__file__).resolve().parent / "run_phenix_dock_refine.py")),
+        )
+        command = [
+            "python3",
+            helper_script,
+            "--map",
+            map_arg,
+            "--reference-model",
+            reference_model,
+            "--output-dir",
+            runtime_output_dir,
+        ]
+        if protein_fasta:
+            command += ["--seq", protein_fasta]
+        if request.get("resolution_angstrom"):
+            command += ["--resolution", str(request["resolution_angstrom"])]
+
+        dock_nproc = backend_options.get("dock_nproc", backend_options.get("nproc", 8))
+        refine_nproc = backend_options.get("refine_nproc", backend_options.get("nproc", 8))
+        refine_macro_cycles = backend_options.get("refine_macro_cycles", 3)
+        if dock_nproc:
+            command += ["--dock-nproc", str(dock_nproc)]
+        if refine_nproc:
+            command += ["--refine-nproc", str(refine_nproc)]
+        if refine_macro_cycles:
+            command += ["--refine-macro-cycles", str(refine_macro_cycles)]
+        if backend_options.get("dock_chains_individually"):
+            command.append("--dock-chains-individually")
+        if backend_options.get("skip_refine"):
+            command.append("--skip-refine")
+
+        final_model = backend_output_dir / "output_model.pdb"
+        return {
+            "command": command,
+            "backend_output_dir": backend_output_dir,
+            "expected_final_model": final_model,
+        }
+
+    raise ValueError(f"Unsupported backend: {backend}")
+
+
+def collect_summary(
+    request: Dict,
+    mode: str,
+    backend: str,
+    runtime: RuntimeConfig,
+    paths: Dict[str, Optional[Path]],
+    command_plan: Dict[str, object],
+    output_dir: Path,
+    returncode: int,
+) -> Dict:
+    expected_model = Path(command_plan["expected_final_model"])
+    return {
+        "job_name": request.get("job_name"),
+        "mode": mode,
+        "backend": backend,
+        "runtime": {
+            "kind": runtime.kind,
+            "distribution": runtime.distribution,
+            "activation": runtime.activation,
+        },
+        "inputs": {
+            "map_path": str(paths["map_path"]),
+            "prepared_map_path": str(paths["prepared_map_path"]),
+            "protein_fasta": str(paths["protein_fasta"]) if paths["protein_fasta"] else None,
+            "rna_fasta": str(paths["rna_fasta"]) if paths["rna_fasta"] else None,
+            "dna_fasta": str(paths["dna_fasta"]) if paths["dna_fasta"] else None,
+            "reference_model": str(paths["reference_model"]) if paths["reference_model"] else None,
+            "mask_path": str(paths["mask_path"]) if paths["mask_path"] else None,
+        },
+        "outputs": {
+            "output_dir": str(output_dir),
+            "backend_output_dir": str(command_plan["backend_output_dir"]),
+            "stdout_log": str(output_dir / "stdout.log"),
+            "stderr_log": str(output_dir / "stderr.log"),
+            "expected_final_model": str(expected_model),
+            "final_model_exists": expected_model.exists(),
+        },
+        "return_code": returncode,
+        "command": command_plan["command"],
+    }
+
+
+def describe_backends() -> None:
+    payload = []
+    for backend_name, metadata in BACKEND_CAPABILITIES.items():
+        payload.append(
+            {
+                "backend": backend_name,
+                "modes": sorted(metadata["modes"]),
+                "description": metadata["description"],
+            }
+        )
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Unified cryo-EM initial-model generation runner.")
+    parser.add_argument("--request", help="JSON request file describing inputs, backend preference, and runtime.")
+    parser.add_argument("--dry-run", action="store_true", help="Resolve mode and backend, but do not execute.")
+    parser.add_argument("--describe-backends", action="store_true", help="Print backend capability metadata.")
+    args = parser.parse_args()
+
+    if args.describe_backends:
+        describe_backends()
+        return 0
+
+    if not args.request:
+        parser.error("--request is required unless --describe-backends is used.")
+
+    request_path = Path(args.request).expanduser().resolve()
+    request = load_json(request_path)
+    request_base_dir = request_path.parent
+    runtime = RuntimeConfig.from_request(request)
+
+    output_dir = normalize_host_path(request.get("output_dir"), request_base_dir)
+    if not output_dir:
+        raise RuntimeError("output_dir is required in the request JSON.")
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    mode = infer_mode(request)
+    backend = select_backend(request, mode, runtime)
+    paths = prepare_paths(request, output_dir, request_base_dir)
+    command_plan = build_command(backend, request, mode, runtime, paths, output_dir)
+
+    dump_json(output_dir / "resolved_request.json", request)
+    dump_json(
+        output_dir / "execution_plan.json",
+        {
+            "mode": mode,
+            "backend": backend,
+            "runtime": {
+                "kind": runtime.kind,
+                "distribution": runtime.distribution,
+                "activation": runtime.activation,
+            },
+            "command": command_plan["command"],
+            "capabilities": {
+                "description": BACKEND_CAPABILITIES.get(backend, {}).get("description"),
+                "modes": sorted(BACKEND_CAPABILITIES.get(backend, {}).get("modes", [])),
+            },
+        },
+    )
+    with (output_dir / "command.txt").open("w", encoding="utf-8") as handle:
+        handle.write(" ".join(shlex.quote(part) for part in command_plan["command"]) + "\n")
+
+    if args.dry_run:
+        summary = collect_summary(request, mode, backend, runtime, paths, command_plan, output_dir, 0)
+        dump_json(output_dir / "run_summary.json", summary)
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+
+    stdout_path = output_dir / "stdout.log"
+    stderr_path = output_dir / "stderr.log"
+    result = run_command(
+        command_plan["command"],
+        runtime=runtime,
+        stdout_path=stdout_path,
+        stderr_path=stderr_path,
+        check=False,
+    )
+
+    summary = collect_summary(request, mode, backend, runtime, paths, command_plan, output_dir, result.returncode)
+    dump_json(output_dir / "run_summary.json", summary)
+
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Initial-model run failed. Inspect logs at {stdout_path} and {stderr_path}."
+        )
+
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:  # pragma: no cover
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)

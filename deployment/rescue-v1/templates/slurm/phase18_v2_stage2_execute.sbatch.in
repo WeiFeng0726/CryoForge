@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=cfhot_v2_s2
+#SBATCH --partition=cpu
+#SBATCH --qos=cpu96
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=32
+#SBATCH --mem=96G
+#SBATCH --time=72:00:00
+#SBATCH --array=0-2%3
+#SBATCH --output=@RUN_ROOT@/logs/%x-%A_%a.out
+#SBATCH --error=@RUN_ROOT@/logs/%x-%A_%a.err
+
+set -euo pipefail
+ROOT=@RUN_ROOT@
+source "${ROOT}/slurm/common_case.sh"
+require_cnode
+load_case_row "${ROOT}" "${SLURM_ARRAY_TASK_ID}"
+PY=@TOOLS_HOME@/.conda/envs/mapagent/bin/python
+BASE="${RUNTIME_ROOT}/stage1_connectivity_v2/stage1_connectivity_v2_post_qc_model.cif"
+EVIDENCE="${RUNTIME_ROOT}/runtime_evidence_after_connectivity_v2"
+GNNROOT="${RUNTIME_ROOT}/gnnrl_after_connectivity_v2"
+PRED="${GNNROOT}/predictions/stage2/stage2_v3_selected_actions.tsv"
+SOURCE="${RUNTIME_ROOT}/stage2_source_after_connectivity_v2"
+BATCH="${RUNTIME_ROOT}/stage2_batch_after_connectivity_v2"
+FINAL="${RUNTIME_ROOT}/stage2_final_after_connectivity_v2"
+OUTPUT_MODEL="${FINAL}/stage2_post_qc_model.cif"
+DEPLOYABLE="${RUNTIME_ROOT}/stage2_deployable_after_connectivity_v2"
+rm -rf "${SOURCE}" "${BATCH}" "${FINAL}" "${DEPLOYABLE}"
+mkdir -p "${SOURCE}" "${BATCH}" "${FINAL}/compose" "${DEPLOYABLE}/candidates"
+source @TOOLS_HOME@/map_agent_suite/use_map_agent_suite.sh >/dev/null
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+export OPENBLAS_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+export MKL_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+
+if [[ -s "${PRED}" && "$(wc -l < "${PRED}")" -gt 1 ]]; then
+  "${PY}" "${ROOT}/scripts/prepare_team41_full_staged_execution.py" \
+    --stage 2 --sample-id "${SAMPLE_ID}" --resolution "${RESOLUTION}" --model "${BASE}" \
+    --regions "${EVIDENCE}/runtime_region_candidates.tsv" --predictions "${PRED}" \
+    --sample-metrics "${EVIDENCE}/runtime_sample_metrics.tsv" \
+    --full-map "${RUNTIME_INPUTS}/emd_${EMD_ID}.map" \
+    --half-map-1 "${RUNTIME_INPUTS}/emd_${EMD_ID}_half_map_1.map" \
+    --half-map-2 "${RUNTIME_INPUTS}/emd_${EMD_ID}_half_map_2.map" \
+    --fasta "${RUNTIME_INPUTS}/runtime_chain_sequences.fasta" \
+    --af-model "${RUNTIME_INPUTS}/af_composite_init_placed.pdb" --output-root "${SOURCE}"
+
+  "${PY}" @TOOLS_HOME@/cryoem_staged_repair_agent/scripts/launch_stage23_exhaustive_batch.py \
+    --panel-tsv "${SOURCE}/stage2_selected_action_panel.tsv" --source-workspace-root "${SOURCE}" \
+    --batch-root "${BATCH}" --round-index 2 --job-prefix "cfhotv2${SLURM_ARRAY_TASK_ID}s2" \
+    --partition cpu --qos cpu96 --cpus 4 --mem-gb 24 --time-hours 70 \
+    --rows-per-task 1 --array-concurrency 8 \
+    --qc-policy-version cryoforge_v1_complex_case_stage2_localqc \
+    --qc-evidence-mode deployable
+
+  "${PY}" "${ROOT}/scripts/patch_stage23_exec_for_localqc.py" \
+    --sbatch "${BATCH}/run_exec_array.sbatch" \
+    --executor "${ROOT}/scripts/execute_parallel_repair_task_localqc.py"
+
+  EXEC_TASKS=$("${PY}" - "${BATCH}/materialization_summary.json" <<'PY'
+import json, sys
+print(int(json.load(open(sys.argv[1])).get("array_tasks", 0)))
+PY
+)
+  mkdir -p "${BATCH}/logs/inline"
+  seq 1 "${EXEC_TASKS}" | xargs -P8 -I{} bash -c '
+    idx="$1"; batch="$2"
+    OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 \
+      SLURM_CPUS_PER_TASK=4 SLURM_ARRAY_TASK_ID="${idx}" \
+      bash "${batch}/run_exec_array.sbatch" \
+      >"${batch}/logs/inline/exec_${idx}.out" \
+      2>"${batch}/logs/inline/exec_${idx}.err"
+  ' _ {} "${BATCH}"
+  bash "${BATCH}/run_finalize.sbatch"
+  "${PY}" "${ROOT}/scripts/run_deployable_candidate_qc_batch.py" \
+    --outcomes "${BATCH}/workspace/repair_loop/action_outcomes.tsv" \
+    --full-map "${RUNTIME_INPUTS}/emd_${EMD_ID}.map" \
+    --half-map-1 "${RUNTIME_INPUTS}/emd_${EMD_ID}_half_map_1.map" \
+    --half-map-2 "${RUNTIME_INPUTS}/emd_${EMD_ID}_half_map_2.map" \
+    --halfmap-script "${ROOT}/scripts/compute_residue_halfmap_proxy.py" \
+    --single-row-script "${ROOT}/scripts/run_team41_stage2_deployable_candidate_qc.py" \
+    --output-root "${DEPLOYABLE}/candidates" --workers 8 --threads-per-worker 4
+  "${PY}" "${ROOT}/scripts/reclassify_team41_stage2_deployable_qc.py" \
+    --raw-outcomes "${BATCH}/workspace/repair_loop/action_outcomes.tsv" \
+    --selected-actions "${BATCH}/workspace/repair_loop/rounds/round_002/selected_actions.tsv" \
+    --baseline-model "${BASE}" \
+    --baseline-geometry "${RUNTIME_ROOT}/stage1_postqc_after_connectivity_v2/residue_geometry" \
+    --baseline-qscore "${RUNTIME_ROOT}/stage1_postqc_after_connectivity_v2/qscore/qscore_residue_scores.tsv" \
+    --baseline-halfmap "${RUNTIME_ROOT}/stage1_postqc_after_connectivity_v2/halfmap_proxy/residue_halfmap_density_proxy.tsv" \
+    --candidate-qc-root "${DEPLOYABLE}/candidates" \
+    --raw-qc-attempt-root "${BATCH}/workspace/repair_loop/rounds/round_002/qc_attempts" \
+    --output "${DEPLOYABLE}/stage2_action_outcomes.deployable.tsv" \
+    --summary "${DEPLOYABLE}/stage2_deployable_summary.json"
+  "${PY}" "${ROOT}/scripts/compose_accepted_action_patches.py" \
+    --base-model "${BASE}" \
+    --selected-actions "${BATCH}/workspace/repair_loop/rounds/round_002/selected_actions.tsv" \
+    --outcomes "${DEPLOYABLE}/stage2_action_outcomes.deployable.tsv" \
+    --output-model "${OUTPUT_MODEL}" --audit-dir "${FINAL}/compose"
+else
+  "${PY}" "${ROOT}/scripts/copy_model_to_cif.py" --input "${BASE}" --output "${OUTPUT_MODEL}"
+  printf '{"sample_id":"%s","selected_stage2_actions":0,"runtime_gold_used":false}\n' "${SAMPLE_ID}" \
+    >"${FINAL}/compose/no_action_summary.json"
+fi
+find "${SOURCE}" "${BATCH}" "${DEPLOYABLE}" "${FINAL}" -type f -print0 2>/dev/null | sort -z | xargs -0 sha256sum \
+  >"${FINAL}/stage2_sha256.tsv"

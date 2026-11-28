@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+import gemmi  # type: ignore
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Sequentially fill all detected internal missing-residue gaps for one sample-mode."
+    )
+    parser.add_argument("--base-panel", required=True)
+    parser.add_argument("--sample-id", required=True)
+    parser.add_argument("--init-mode", required=True)
+    parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--start-model", default="", help="Optional model to start from instead of the panel init_model_path.")
+    parser.add_argument("--composite-script", required=True)
+    parser.add_argument("--targeted-gap-script", required=True)
+    parser.add_argument("--coot-script", required=True)
+    parser.add_argument("--python", default=sys.executable)
+    parser.add_argument("--coot-mini-rsr", default="/opt/ccpem-1.6.0/bin/coot-mini-rsr")
+    parser.add_argument("--max-events", type=int, default=50)
+    parser.add_argument("--max-missing-residues", type=int, default=12)
+    parser.add_argument("--max-window-residues", type=int, default=20)
+    parser.add_argument("--residual-rsr-pass-limit", type=int, default=4)
+    parser.add_argument("--coot-timeout-seconds", type=int, default=600)
+    parser.add_argument("--allow-low-confidence-linear", action="store_true")
+    parser.add_argument("--geometry-gate-script", required=True)
+    parser.add_argument("--backbone-rescue-script", required=True)
+    return parser.parse_args()
+
+
+def read_tsv(path: Path) -> List[Dict[str, str]]:
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        return [{k: "" if v is None else v for k, v in row.items()} for row in csv.DictReader(handle, delimiter="\t")]
+
+
+def write_tsv(path: Path, rows: Sequence[Mapping[str, object]], columns: Sequence[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(columns), delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({column: row.get(column, "") for column in columns})
+
+
+def dump_json(path: Path, payload: Mapping[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def load_json(path: Path) -> Dict[str, object]:
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def find_base_row(panel: Sequence[Mapping[str, str]], sample_id: str, init_mode: str) -> Dict[str, str]:
+    for row in panel:
+        if row.get("sample_id") == sample_id and row.get("init_mode") == init_mode:
+            return dict(row)
+    raise SystemExit(f"No base row for {sample_id} / {init_mode} in panel")
+
+
+def residue_number(residue: gemmi.Residue) -> int:
+    return int(residue.seqid.num)
+
+
+def polymer_residues(chain: gemmi.Chain) -> List[gemmi.Residue]:
+    residues: List[gemmi.Residue] = []
+    seen = set()
+    for residue in chain:
+        if residue.seqid.num is None:
+            continue
+        key = (int(residue.seqid.num), residue.seqid.icode)
+        if key in seen:
+            continue
+        if not any(atom.name.strip() in {"N", "CA", "C"} for atom in residue):
+            continue
+        residues.append(residue)
+        seen.add(key)
+    residues.sort(key=lambda residue: int(residue.seqid.num))
+    return residues
+
+
+def scan_internal_missing_gaps(
+    model_path: Path,
+    *,
+    max_missing_residues: int,
+    max_window_residues: int,
+) -> List[Dict[str, object]]:
+    structure = gemmi.read_structure(str(model_path))
+    events: List[Dict[str, object]] = []
+    for model in structure:
+        for chain in model:
+            residues = polymer_residues(chain)
+            for left, right in zip(residues, residues[1:]):
+                left_num = residue_number(left)
+                right_num = residue_number(right)
+                if right_num <= left_num + 1:
+                    continue
+                missing = list(range(left_num + 1, right_num))
+                if not missing:
+                    continue
+                if len(missing) > max_missing_residues:
+                    continue
+                if (right_num - left_num + 1) > max_window_residues:
+                    continue
+                events.append(
+                    {
+                        "chain_id": chain.name,
+                        "start_residue": left_num,
+                        "end_residue": right_num,
+                        "missing_residues": ",".join(str(v) for v in missing),
+                        "missing_residue_count": len(missing),
+                        "window_residue_count": right_num - left_num + 1,
+                    }
+                )
+    events.sort(key=lambda row: (-int(row["missing_residue_count"]), str(row["chain_id"]), int(row["start_residue"])))
+    return events
+
+
+def panel_columns(row: Mapping[str, object]) -> List[str]:
+    preferred = [
+        "rank",
+        "sample_id",
+        "init_mode",
+        "region_id",
+        "chain_id",
+        "start_residue",
+        "end_residue",
+        "gap_class",
+        "repairability_status",
+        "confidence_label",
+        "primary_strategy",
+        "source_inventory",
+        "map_support_class",
+        "mean_fsc_q",
+        "mean_q_score",
+        "classification_reasons",
+        "planned_actions",
+        "selection_score",
+        "backend_script",
+        "action_name",
+        "execution_strategy",
+        "workspace_root",
+        "output_dir",
+        "sample_dir",
+        "mode_result_dir",
+        "init_model_path",
+        "original_init_model_path",
+        "prior_model_path",
+        "fasta_path",
+        "full_map_path",
+        "half_map1_path",
+        "half_map2_path",
+        "resolution",
+        "selection",
+        "path_ready",
+        "has_half_maps",
+        "has_prior",
+    ]
+    return [key for key in preferred if key in row] + [key for key in row if key not in preferred]
+
+
+def run_command(command: Sequence[str]) -> Dict[str, object]:
+    started = datetime.now().isoformat(timespec="seconds")
+    proc = subprocess.run(command, text=True, capture_output=True)
+    return {
+        "command": list(command),
+        "started_at": started,
+        "finished_at": datetime.now().isoformat(timespec="seconds"),
+        "return_code": proc.returncode,
+        "stdout": proc.stdout[-8000:],
+        "stderr": proc.stderr[-8000:],
+    }
+
+
+def write_model_as_mmcif(source: Path, destination: Path) -> None:
+    structure = gemmi.read_structure(str(source))
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    structure.make_mmcif_document().write_file(str(destination))
+
+
+def make_event_row(base: Mapping[str, str], event: Mapping[str, object], current_model: Path, output_dir: Path, event_index: int) -> Dict[str, object]:
+    chain_id = str(event["chain_id"])
+    start = int(event["start_residue"])
+    end = int(event["end_residue"])
+    row: Dict[str, object] = dict(base)
+    row.update(
+        {
+            "rank": event_index,
+            "region_id": f"{base.get('sample_id','sample')}__{base.get('init_mode','mode')}__{chain_id}__ALLGAP_{event_index:03d}_{start}_{end}",
+            "chain_id": chain_id,
+            "start_residue": start,
+            "end_residue": end,
+            "gap_class": "SHORT_MISSING_GAP" if int(event["missing_residue_count"]) <= 3 else "UNBUILT_DENSITY",
+            "repairability_status": "MAP_OR_REFERENCE_GUIDED_GAP_FILL_CANDIDATE",
+            "confidence_label": "runtime_recomputed",
+            "primary_strategy": "sample_level_all_gap_sequential_fill",
+            "source_inventory": "dynamic_coordinate_scan",
+            "map_support_class": "runtime_local_sampling",
+            "classification_reasons": f"dynamic_missing_numbers={event.get('missing_residues','')}",
+            "planned_actions": "GAPFILL_V2B_CONNECTIVITY_REPAIR->BACKBONE_ONLY_RSR->residual_event_RSR",
+            "selection_score": 100 - min(event_index, 99),
+            "action_name": "GAPFILL_V2B_CONNECTIVITY_REPAIR",
+            "execution_strategy": "sequential_accept_rollback",
+            "output_dir": str(output_dir / f"event_{event_index:03d}_{chain_id}_{start}_{end}"),
+            # The composite backend requires this field even when the targeted
+            # coordinate builder can operate from explicit model/map paths.
+            "workspace_root": str(
+                base.get("workspace_root")
+                or base.get("sample_dir")
+                or output_dir
+            ),
+            "init_model_path": str(current_model),
+            "selection": f"chain {chain_id} and resseq {start}:{end}",
+            "path_ready": True,
+        }
+    )
+    return row
+
+
+def main() -> int:
+    args = parse_args()
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    base = find_base_row(read_tsv(Path(args.base_panel)), args.sample_id, args.init_mode)
+    start_model_path = Path(args.start_model) if str(args.start_model).strip() else Path(base["init_model_path"])
+    current_model = start_model_path
+    if not current_model.exists():
+        raise SystemExit(f"Missing init model: {current_model}")
+
+    initial_events = scan_internal_missing_gaps(
+        current_model,
+        max_missing_residues=args.max_missing_residues,
+        max_window_residues=args.max_window_residues,
+    )
+    write_tsv(
+        output_dir / "initial_detected_gaps.tsv",
+        initial_events,
+        ["chain_id", "start_residue", "end_residue", "missing_residues", "missing_residue_count", "window_residue_count"],
+    )
+    attempted: set[Tuple[str, int, int]] = set()
+    event_rows: List[Dict[str, object]] = []
+    accepted_count = 0
+    rejected_count = 0
+    step_index = 0
+
+    while step_index < int(args.max_events):
+        events = scan_internal_missing_gaps(
+            current_model,
+            max_missing_residues=args.max_missing_residues,
+            max_window_residues=args.max_window_residues,
+        )
+        next_event: Optional[Dict[str, object]] = None
+        for event in events:
+            key = (str(event["chain_id"]), int(event["start_residue"]), int(event["end_residue"]))
+            if key not in attempted:
+                next_event = event
+                break
+        if next_event is None:
+            break
+        step_index += 1
+        key = (str(next_event["chain_id"]), int(next_event["start_residue"]), int(next_event["end_residue"]))
+        attempted.add(key)
+        row = make_event_row(base, next_event, current_model, output_dir, step_index)
+        one_panel = output_dir / f"event_{step_index:03d}.panel.tsv"
+        write_tsv(one_panel, [row], panel_columns(row))
+        event_output_root = output_dir / "event_outputs" / f"event_{step_index:03d}"
+        command = [
+            args.python,
+            args.composite_script,
+            "--panel",
+            str(one_panel),
+            "--row-index",
+            "1",
+            "--output-root",
+            str(event_output_root),
+            "--targeted-gap-script",
+            args.targeted_gap_script,
+            "--coot-script",
+            args.coot_script,
+            "--python",
+            args.python,
+            "--coot-mini-rsr",
+            args.coot_mini_rsr,
+            "--max-missing-residues",
+            str(args.max_missing_residues),
+            "--coot-timeout-seconds",
+            str(args.coot_timeout_seconds),
+            "--residual-rsr-pass-limit",
+            str(args.residual_rsr_pass_limit),
+            "--allow-low-confidence-linear",
+        ]
+        if not args.allow_low_confidence_linear:
+            command = command[:-1]
+        run = run_command(command)
+        event_dir = next(event_output_root.glob("*"), None)
+        summary = load_json(event_dir / "composite_gap_fill_summary.json") if event_dir else {}
+        final_label = str(summary.get("final_label", ""))
+        output_model = str(summary.get("rsr_output_model") or summary.get("targeted_output_model") or "")
+        backend_output_model = output_model
+        backend_accepted = (
+            (final_label.startswith("gap_filled") or final_label == "partial_connectivity_improved")
+            and output_model
+            and Path(output_model).exists()
+        )
+        geometry_gate_json = output_dir / "event_geometry_qc" / f"event_{step_index:03d}.json"
+        geometry_gate_status = "not_run_backend_rejected"
+        geometry_gate_failed_checks: object = []
+        full_atom_geometry_gate_json = geometry_gate_json
+        backbone_rescue_attempted = False
+        backbone_rescue_output_model = ""
+        backbone_rescue_geometry_gate_json = output_dir / "event_geometry_qc" / f"event_{step_index:03d}.backbone_rescue.json"
+        accepted = False
+        if backend_accepted:
+            gate_command = [
+                args.python,
+                args.geometry_gate_script,
+                "--before-model",
+                str(current_model),
+                "--after-model",
+                output_model,
+                "--chain",
+                str(next_event["chain_id"]),
+                "--start-residue",
+                str(next_event["start_residue"]),
+                "--end-residue",
+                str(next_event["end_residue"]),
+                "--cache-dir",
+                str(output_dir / "geometry_qc_cache"),
+                "--output",
+                str(geometry_gate_json),
+            ]
+            gate_run = run_command(gate_command)
+            gate_summary = load_json(geometry_gate_json)
+            geometry_gate_status = str(gate_summary.get("status", "geometry_gate_technical_failure"))
+            geometry_gate_failed_checks = gate_summary.get("failed_checks", [])
+            accepted = gate_run.get("return_code") == 0 and bool(gate_summary.get("accepted"))
+            failed_set = {str(value) for value in geometry_gate_failed_checks}
+            sidechain_rescue_failures = {
+                "local_cbeta_outliers_non_regression",
+                "local_clashes_non_regression",
+                "global_cbeta_outliers_non_regression",
+                "global_clashscore_non_regression",
+            }
+            if not accepted and failed_set and failed_set.issubset(sidechain_rescue_failures):
+                backbone_rescue_attempted = True
+                rescue_dir = output_dir / "event_backbone_rescue" / f"event_{step_index:03d}"
+                rescue_model = rescue_dir / "backbone_only_candidate.cif"
+                rescue_summary = rescue_dir / "backbone_only_candidate.summary.json"
+                rescue_run = run_command(
+                    [
+                        args.python,
+                        args.backbone_rescue_script,
+                        "--before-model",
+                        str(current_model),
+                        "--model",
+                        backend_output_model,
+                        "--chain",
+                        str(next_event["chain_id"]),
+                        "--residues",
+                        str(next_event.get("missing_residues", "")),
+                        "--output",
+                        str(rescue_model),
+                        "--summary",
+                        str(rescue_summary),
+                    ]
+                )
+                if rescue_run.get("return_code") == 0 and rescue_model.exists():
+                    backbone_rescue_output_model = str(rescue_model)
+                    rescue_gate_run = run_command(
+                        [
+                            args.python,
+                            args.geometry_gate_script,
+                            "--before-model",
+                            str(current_model),
+                            "--after-model",
+                            str(rescue_model),
+                            "--chain",
+                            str(next_event["chain_id"]),
+                            "--start-residue",
+                            str(next_event["start_residue"]),
+                            "--end-residue",
+                            str(next_event["end_residue"]),
+                            "--cache-dir",
+                            str(output_dir / "geometry_qc_cache"),
+                            "--output",
+                            str(backbone_rescue_geometry_gate_json),
+                        ]
+                    )
+                    rescue_gate_summary = load_json(backbone_rescue_geometry_gate_json)
+                    geometry_gate_status = "backbone_rescue_" + str(
+                        rescue_gate_summary.get("status", "geometry_gate_technical_failure")
+                    )
+                    geometry_gate_failed_checks = rescue_gate_summary.get("failed_checks", [])
+                    accepted = rescue_gate_run.get("return_code") == 0 and bool(
+                        rescue_gate_summary.get("accepted")
+                    )
+                    if accepted:
+                        output_model = str(rescue_model)
+        if accepted:
+            current_model = Path(output_model)
+            accepted_count += 1
+        else:
+            rejected_count += 1
+        event_rows.append(
+            {
+                "step_index": step_index,
+                "chain_id": next_event.get("chain_id", ""),
+                "start_residue": next_event.get("start_residue", ""),
+                "end_residue": next_event.get("end_residue", ""),
+                "missing_residues": next_event.get("missing_residues", ""),
+                "missing_residue_count": next_event.get("missing_residue_count", ""),
+                "backend_accepted": backend_accepted,
+                "accepted": accepted,
+                "final_label": final_label,
+                "confidence_label": summary.get("confidence_label", ""),
+                "geometry_gate_status": geometry_gate_status,
+                "geometry_gate_failed_checks": json.dumps(geometry_gate_failed_checks, ensure_ascii=False),
+                "geometry_gate_json": str(backbone_rescue_geometry_gate_json if backbone_rescue_attempted else geometry_gate_json) if backend_accepted else "",
+                "full_atom_geometry_gate_json": str(full_atom_geometry_gate_json) if backend_accepted else "",
+                "backbone_rescue_attempted": backbone_rescue_attempted,
+                "backbone_rescue_output_model": backbone_rescue_output_model,
+                "backbone_rescue_geometry_gate_json": str(backbone_rescue_geometry_gate_json) if backbone_rescue_attempted else "",
+                "before_break_count": (summary.get("before_status") or {}).get("break_count", "") if isinstance(summary.get("before_status"), dict) else "",
+                "final_break_count": (summary.get("final_status") or {}).get("break_count", "") if isinstance(summary.get("final_status"), dict) else "",
+                "inserted_residue_count": summary.get("targeted_inserted_residue_count", ""),
+                "sequence_identity_statuses": summary.get("targeted_sequence_identity_statuses", ""),
+                "inserted_one_letter_sequences": summary.get("targeted_inserted_one_letter_sequences", ""),
+                "inserted_residue_names": summary.get("targeted_inserted_residue_names", ""),
+                "sequence_guided_sidechain_statuses": summary.get("targeted_sequence_guided_sidechain_statuses", ""),
+                "output_model": output_model,
+                "event_summary_json": str(event_dir / "composite_gap_fill_summary.json") if event_dir else "",
+                "return_code": run.get("return_code", ""),
+            }
+        )
+        write_tsv(
+            output_dir / "all_gap_events.tsv",
+            event_rows,
+            [
+                "step_index",
+                "chain_id",
+                "start_residue",
+                "end_residue",
+                "missing_residues",
+                "missing_residue_count",
+                "backend_accepted",
+                "accepted",
+                "final_label",
+                "confidence_label",
+                "geometry_gate_status",
+                "geometry_gate_failed_checks",
+                "geometry_gate_json",
+                "full_atom_geometry_gate_json",
+                "backbone_rescue_attempted",
+                "backbone_rescue_output_model",
+                "backbone_rescue_geometry_gate_json",
+                "before_break_count",
+                "final_break_count",
+                "inserted_residue_count",
+                "sequence_identity_statuses",
+                "inserted_one_letter_sequences",
+                "inserted_residue_names",
+                "sequence_guided_sidechain_statuses",
+                "output_model",
+                "event_summary_json",
+                "return_code",
+            ],
+        )
+        current_remaining = scan_internal_missing_gaps(
+            current_model,
+            max_missing_residues=args.max_missing_residues,
+            max_window_residues=args.max_window_residues,
+        )
+        dump_json(
+            output_dir / "all_gap_progress.json",
+            {
+                "sample_id": args.sample_id,
+                "init_mode": args.init_mode,
+                "initial_gap_count": len(initial_events),
+                "attempted_event_count": len(event_rows),
+                "accepted_event_count": accepted_count,
+                "rejected_event_count": rejected_count,
+                "current_remaining_gap_count": len(current_remaining),
+                "current_model": str(current_model),
+                "last_event": event_rows[-1],
+            },
+        )
+
+    final_model = output_dir / "all_gap_repaired_model.cif"
+    write_model_as_mmcif(current_model, final_model)
+    remaining_events = scan_internal_missing_gaps(
+        final_model,
+        max_missing_residues=args.max_missing_residues,
+        max_window_residues=args.max_window_residues,
+    )
+    write_tsv(
+        output_dir / "all_gap_events.tsv",
+        event_rows,
+        [
+            "step_index",
+            "chain_id",
+            "start_residue",
+            "end_residue",
+            "missing_residues",
+            "missing_residue_count",
+            "backend_accepted",
+            "accepted",
+            "final_label",
+            "confidence_label",
+            "geometry_gate_status",
+            "geometry_gate_failed_checks",
+            "geometry_gate_json",
+            "full_atom_geometry_gate_json",
+            "backbone_rescue_attempted",
+            "backbone_rescue_output_model",
+            "backbone_rescue_geometry_gate_json",
+            "before_break_count",
+            "final_break_count",
+            "inserted_residue_count",
+            "sequence_identity_statuses",
+            "inserted_one_letter_sequences",
+            "inserted_residue_names",
+            "sequence_guided_sidechain_statuses",
+            "output_model",
+            "event_summary_json",
+            "return_code",
+        ],
+    )
+    write_tsv(
+        output_dir / "remaining_detected_gaps.tsv",
+        remaining_events,
+        ["chain_id", "start_residue", "end_residue", "missing_residues", "missing_residue_count", "window_residue_count"],
+    )
+    payload = {
+        "sample_id": args.sample_id,
+        "init_mode": args.init_mode,
+        "started_from_model": str(start_model_path),
+        "final_model": str(final_model),
+        "initial_gap_count": len(initial_events),
+        "remaining_gap_count": len(remaining_events),
+        "attempted_event_count": len(event_rows),
+        "accepted_event_count": accepted_count,
+        "rejected_event_count": rejected_count,
+        "event_table": str(output_dir / "all_gap_events.tsv"),
+        "initial_gap_table": str(output_dir / "initial_detected_gaps.tsv"),
+        "remaining_gap_table": str(output_dir / "remaining_detected_gaps.tsv"),
+    }
+    dump_json(output_dir / "all_gap_summary.json", payload)
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

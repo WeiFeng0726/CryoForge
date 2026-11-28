@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=cfhot_rfinalqc
+#SBATCH --partition=cpu
+#SBATCH --qos=cpu96
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=32
+#SBATCH --mem=128G
+#SBATCH --time=24:00:00
+#SBATCH --array=0-2%3
+#SBATCH --output=@RUN_ROOT@/logs/%x-%A_%a.out
+#SBATCH --error=@RUN_ROOT@/logs/%x-%A_%a.err
+
+set -euo pipefail
+ROOT=@RUN_ROOT@
+source "${ROOT}/slurm/common_case.sh"
+require_cnode
+load_case_row "${ROOT}" "${SLURM_ARRAY_TASK_ID}"
+
+PY=@TOOLS_HOME@/.conda/envs/mapagent/bin/python
+INIT="${RUNTIME_INPUTS}/modelangelo_init_runtime_canonical.pdb"
+MODEL="${RUNTIME_ROOT}/unresolved_rescue_v1/final/CryoForge_postQC_rescue_v1.cif"
+MAP="${RUNTIME_INPUTS}/emd_${EMD_ID}.map"
+HALF1="${RUNTIME_INPUTS}/emd_${EMD_ID}_half_map_1.map"
+HALF2="${RUNTIME_INPUTS}/emd_${EMD_ID}_half_map_2.map"
+GOLD="${SAMPLE_DIR}/rcsb/${PDB_ID,,}_deposited_gold_posthoc_only.cif"
+QC="${RUNTIME_ROOT}/unresolved_rescue_v1/final_qc"
+POSTHOC="${SAMPLE_DIR}/posthoc_only/unresolved_rescue_v1_final_audit"
+
+rm -rf "${QC}" "${POSTHOC}"
+mkdir -p "${QC}/phenix" "${QC}/qscore" "${QC}/halfmap_proxy" \
+  "${QC}/residue_geometry" "${POSTHOC}"
+
+source @TOOLS_HOME@/apps/phenix-2.0-5936-cuda12/phenix_env.sh
+source @TOOLS_HOME@/map_agent_suite/use_map_agent_suite.sh >/dev/null
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+export OPENBLAS_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+export MKL_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+
+phenix.validation_cryoem "${MODEL}" "${MAP}" resolution="${RESOLUTION}" \
+  --json-filename="${QC}/phenix/validation_cryoem.json" --overwrite \
+  >"${QC}/phenix/validation_cryoem.stdout.log" 2>"${QC}/phenix/validation_cryoem.stderr.log"
+
+"${PY}" @TOOLS_HOME@/map_agent_next_round_current/map_agent_suite/tools/run_qscore_mapq.py \
+  --model "${MODEL}" --full-map "${MAP}" --outdir "${QC}/qscore" \
+  --resolution "${RESOLUTION}" --np "${SLURM_CPUS_PER_TASK}"
+
+"${PY}" "${ROOT}/scripts/compute_residue_halfmap_proxy.py" \
+  --model "${MODEL}" --full-map "${MAP}" --half-map-1 "${HALF1}" \
+  --half-map-2 "${HALF2}" --output-dir "${QC}/halfmap_proxy"
+
+phenix.ramalyze "${MODEL}" outliers_only=True --json --json-filename "${QC}/residue_geometry/ramalyze.json" \
+  >"${QC}/residue_geometry/ramalyze.stdout.log" 2>"${QC}/residue_geometry/ramalyze.stderr.log"
+phenix.rotalyze "${MODEL}" outliers_only=True --json --json-filename "${QC}/residue_geometry/rotalyze.json" \
+  >"${QC}/residue_geometry/rotalyze.stdout.log" 2>"${QC}/residue_geometry/rotalyze.stderr.log"
+phenix.cbetadev "${MODEL}" outliers_only=True --json --json-filename "${QC}/residue_geometry/cbetadev.json" \
+  >"${QC}/residue_geometry/cbetadev.stdout.log" 2>"${QC}/residue_geometry/cbetadev.stderr.log"
+phenix.clashscore "${MODEL}" --json --json-filename "${QC}/residue_geometry/clashscore.json" \
+  >"${QC}/residue_geometry/clashscore.stdout.log" 2>"${QC}/residue_geometry/clashscore.stderr.log"
+
+"${PY}" "${ROOT}/scripts/audit_complex_case_final.py" \
+  --sample-id "${SAMPLE_ID}" --init "${INIT}" --final "${MODEL}" \
+  --deposited-gold "${GOLD}" --important-interfaces "" \
+  --init-qscore "${RUNTIME_ROOT}/runtime_qc/init/qscore/qscore_residue_scores.tsv" \
+  --final-qscore "${QC}/qscore/qscore_residue_scores.tsv" --output-dir "${POSTHOC}"
+
+find "${QC}" "${POSTHOC}" -type f -print0 | sort -z | xargs -0 sha256sum \
+  >"${RUNTIME_ROOT}/unresolved_rescue_v1/final_qc_and_audit_sha256.tsv"

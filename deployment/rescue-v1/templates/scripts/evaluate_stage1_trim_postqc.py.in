@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+from pathlib import Path
+
+
+def read_tsv(path: Path) -> list[dict[str, str]]:
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        return list(csv.DictReader(handle, delimiter="\t"))
+
+
+def score_map(path: Path) -> dict[tuple[str, int], float]:
+    scores: dict[tuple[str, int], float] = {}
+    for row in read_tsv(path):
+        try:
+            scores[(row["chain_id"], int(float(row["residue_index"])))] = float(row["q_score"])
+        except (KeyError, ValueError):
+            continue
+    return scores
+
+
+def summary_mean(path: Path) -> float:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    metrics = payload.get("metrics", {})
+    return float(metrics.get("average_q_score", metrics.get("overall_average_q", 0.0)))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Gold-free post-QC for conservative sequence-scope trimming.")
+    parser.add_argument("--regions", type=Path, required=True)
+    parser.add_argument("--events", type=Path, required=True)
+    parser.add_argument("--before-qscore", type=Path, required=True)
+    parser.add_argument("--before-qscore-summary", type=Path, required=True)
+    parser.add_argument("--after-qscore-summary", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+
+    before_scores = score_map(args.before_qscore)
+    before_mean = summary_mean(args.before_qscore_summary)
+    after_mean = summary_mean(args.after_qscore_summary)
+    events = read_tsv(args.events)
+    removed = {
+        (row["chain_id"], int(float(row["residue_index"])))
+        for row in events
+        if row.get("execution_status") == "completed"
+    }
+    verdicts: list[dict[str, object]] = []
+    for region in read_tsv(args.regions):
+        if region.get("runtime_phenotype") != "overbuilt_outside_sequence":
+            continue
+        chain = region["chain_id"]
+        start = int(float(region["start_residue"]))
+        end = int(float(region["end_residue"]))
+        positions = [(chain, value) for value in range(start, end + 1)]
+        q_values = [before_scores[key] for key in positions if key in before_scores]
+        target_mean_q = sum(q_values) / len(q_values) if q_values else None
+        complete = all(key in removed for key in positions)
+        unsupported = target_mean_q is not None and target_mean_q < 0.45
+        global_nonregression = after_mean >= before_mean - 0.01
+        accept = complete and unsupported and global_nonregression
+        verdicts.append(
+            {
+                "region_id": region["region_id"],
+                "action": "TRIM_UNSUPPORTED_RESIDUES",
+                "chain_id": chain,
+                "start_residue": start,
+                "end_residue": end,
+                "removed_complete": str(complete).lower(),
+                "pre_action_target_mean_q_score": "" if target_mean_q is None else target_mean_q,
+                "pre_action_global_mean_q_score": before_mean,
+                "post_action_global_mean_q_score": after_mean,
+                "delta_global_mean_q_score": after_mean - before_mean,
+                "post_qc_outcome": "validated_improved" if accept else "rollback_protected",
+                "confidence": "high" if accept else "rejected",
+                "promoted": str(accept).lower(),
+                "post_qc_reason": (
+                    "sequence-out-of-scope residue removed; local full-map support was weak; global map fit non-regressed"
+                    if accept
+                    else "trim failed completeness, local weak-support, or global map-fit non-regression gate"
+                ),
+                "runtime_gold_used": "false",
+                "runtime_human_model_used": "false",
+            }
+        )
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    columns = list(verdicts[0]) if verdicts else ["region_id", "post_qc_outcome"]
+    with args.output.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t")
+        writer.writeheader()
+        writer.writerows(verdicts)
+    print(json.dumps({"verdicts": verdicts}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

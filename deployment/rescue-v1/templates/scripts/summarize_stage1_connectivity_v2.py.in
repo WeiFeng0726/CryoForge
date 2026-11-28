@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Merge Stage1 connectivity-v2 case results without using deposited gold."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+from collections import Counter
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    return parser.parse_args()
+
+
+def load(path: Path) -> dict[str, Any]:
+    value = json.loads(path.read_text(encoding="utf-8"))
+    return value if isinstance(value, dict) else {}
+
+
+def read_tsv(path: Path) -> list[dict[str, str]]:
+    if not path.exists():
+        return []
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        return [{key: value or "" for key, value in row.items()} for row in csv.DictReader(handle, delimiter="\t")]
+
+
+def write_tsv(path: Path, rows: Sequence[Mapping[str, Any]], columns: Sequence[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(columns), delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({column: row.get(column, "") for column in columns})
+
+
+def as_bool(value: str) -> bool:
+    return value.strip().lower() in {"1", "true", "yes"}
+
+
+def main() -> int:
+    args = parse_args()
+    summaries = sorted(args.root.glob("samples/*/cryoforge_v1_runtime/stage1_connectivity_v2/stage1_connectivity_v2_summary.json"))
+    case_rows: list[dict[str, Any]] = []
+    event_rows: list[dict[str, Any]] = []
+    unresolved_rows: list[dict[str, Any]] = []
+    actions: Counter[str] = Counter()
+    confidence: Counter[str] = Counter()
+    for summary_path in summaries:
+        primary = load(summary_path)
+        rescue_path = summary_path.parents[1] / "stage1_connectivity_v2b" / "stage1_connectivity_v2_summary.json"
+        rescue = load(rescue_path) if rescue_path.exists() else {}
+        final_source = rescue or primary
+        sample_id = str(primary.get("sample_id", summary_path.parts[-5]))
+        summary = {
+            "sample_id": sample_id,
+            "initial_total_connectivity_events": primary.get("initial_total_connectivity_events", 0),
+            "final_total_connectivity_events": final_source.get("final_total_connectivity_events", 0),
+            "initial_numbering_gaps": primary.get("initial_numbering_gaps", 0),
+            "final_numbering_gaps": final_source.get("final_numbering_gaps", 0),
+            "initial_bad_cn_links": primary.get("initial_bad_cn_links", 0),
+            "final_bad_cn_links": final_source.get("final_bad_cn_links", 0),
+            "attempted_events": int(primary.get("attempted_events", 0)) + int(rescue.get("attempted_events", 0)),
+            "accepted_events": int(primary.get("accepted_events", 0)) + int(rescue.get("accepted_events", 0)),
+            "remaining_actionable_events": final_source.get("remaining_actionable_events", 0),
+            "remaining_gross_false_links_for_global_route": final_source.get("remaining_gross_false_links_for_global_route", 0),
+            "final_model": final_source.get("final_model", ""),
+        }
+        case_rows.append(summary)
+        for stage_name, source in (("v2", primary), ("v2b", rescue)):
+            if not source:
+                continue
+            events = read_tsv(Path(str(source["event_table"])))
+            for row in events:
+                row = {"sample_id": sample_id, "rescue_round": stage_name, **row}
+                event_rows.append(row)
+                if as_bool(row.get("accepted", "")):
+                    actions[row.get("selected_action", "")] += 1
+                    confidence[row.get("confidence_label", "")] += 1
+        remaining = read_tsv(Path(str(final_source["remaining_event_table"])))
+        for row in remaining:
+            missing = int(float(row.get("missing_residue_count") or 0))
+            cn = float(row["cn_distance"]) if row.get("cn_distance") else None
+            ca = float(row["ca_distance"]) if row.get("ca_distance") else None
+            if row.get("event_type") == "NUMBERING_GAP":
+                route = "STAGE4_LONG_OR_UNSUPPORTED_GAP" if missing > 3 else "STAGE1_SHORT_GAP_NO_SAFE_CANDIDATE"
+            elif cn is None or ca is None or cn > 6.0 or ca > 8.0:
+                route = "STAGE0_GLOBAL_FALSE_LINK_OR_CHAIN_INTERPRETATION"
+            else:
+                route = "STAGE1_LOCAL_BAD_LINK_NO_SAFE_CANDIDATE"
+            unresolved_rows.append({"sample_id": sample_id, **row, "recommended_route": route})
+
+    aggregate = {
+        "runtime_gold_used": False,
+        "case_count": len(case_rows),
+        "initial_total_connectivity_events": sum(int(row.get("initial_total_connectivity_events", 0)) for row in case_rows),
+        "final_total_connectivity_events": sum(int(row.get("final_total_connectivity_events", 0)) for row in case_rows),
+        "initial_numbering_gaps": sum(int(row.get("initial_numbering_gaps", 0)) for row in case_rows),
+        "final_numbering_gaps": sum(int(row.get("final_numbering_gaps", 0)) for row in case_rows),
+        "initial_bad_cn_links": sum(int(row.get("initial_bad_cn_links", 0)) for row in case_rows),
+        "final_bad_cn_links": sum(int(row.get("final_bad_cn_links", 0)) for row in case_rows),
+        "attempted_events": sum(int(row.get("attempted_events", 0)) for row in case_rows),
+        "accepted_events": sum(int(row.get("accepted_events", 0)) for row in case_rows),
+        "accepted_action_counts": dict(actions),
+        "accepted_confidence_counts": dict(confidence),
+        "unresolved_route_counts": dict(Counter(row["recommended_route"] for row in unresolved_rows)),
+    }
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    (args.output_dir / "stage1_connectivity_v2_aggregate.json").write_text(
+        json.dumps(aggregate, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    write_tsv(
+        args.output_dir / "stage1_connectivity_v2_by_case.tsv",
+        case_rows,
+        [
+            "sample_id", "initial_total_connectivity_events", "final_total_connectivity_events",
+            "initial_numbering_gaps", "final_numbering_gaps", "initial_bad_cn_links", "final_bad_cn_links",
+            "attempted_events", "accepted_events", "remaining_actionable_events",
+            "remaining_gross_false_links_for_global_route", "final_model",
+        ],
+    )
+    write_tsv(
+        args.output_dir / "stage1_connectivity_v2_all_events.tsv",
+        event_rows,
+        [
+            "sample_id", "rescue_round", "step", "event_type", "chain_id", "left_residue", "right_residue",
+            "missing_residue_count", "cn_distance", "ca_distance", "candidate_count", "accepted",
+            "selected_action", "confidence_label", "before_model", "selected_model", "event_dir",
+        ],
+    )
+    write_tsv(
+        args.output_dir / "stage1_connectivity_v2_unresolved.tsv",
+        unresolved_rows,
+        [
+            "sample_id", "event_type", "chain_id", "left_residue", "right_residue",
+            "missing_residue_count", "missing_residues", "cn_distance", "ca_distance", "recommended_route",
+        ],
+    )
+    print(json.dumps(aggregate, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

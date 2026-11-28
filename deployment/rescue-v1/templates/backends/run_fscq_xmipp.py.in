@@ -1,0 +1,985 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import os
+import signal
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from statistics import mean
+from typing import Dict, List, Optional, Tuple
+
+import mrcfile
+import numpy as np
+
+if __package__ in {None, ""}:
+    import sys
+
+    sys.path.append(str(Path(__file__).resolve().parent))
+
+from pdb_chain_compat import (
+    restore_scores_to_original_structure,
+    stage_model_for_pdb_tools,
+    structure_to_atom_score_rows,
+    structure_to_residue_score_rows,
+    write_chain_mapping,
+)
+
+
+MAP_AGENT_SUITE_HOME = Path("@TOOLS_HOME@/map_agent_suite")
+PHENIX_HOME = Path("@TOOLS_HOME@/apps/phenix-2.0-5936-cuda12")
+SCIPION_ENV = Path("@TOOLS_HOME@/.conda/envs/scipion3")
+XMIPP_BUILD_ROOT = MAP_AGENT_SUITE_HOME / "tools" / "scipion" / "software" / "em" / "xmipp3-v5" / "build_phenix"
+XMIPP_BIN = XMIPP_BUILD_ROOT / "src" / "xmipp" / "applications" / "programs"
+XMIPP_PYTHON = XMIPP_BUILD_ROOT / "src" / "xmipp"
+BLOCRES_BIN = Path("/opt/bsoft/bin/blocres")
+TIMEOUT_RETURN_CODE = 124
+
+
+def suggested_cpu_workers(default: int = 8) -> int:
+    for key in ("SLURM_CPUS_PER_TASK", "OMP_NUM_THREADS"):
+        value = os.environ.get(key, "").strip()
+        if not value:
+            continue
+        try:
+            parsed = int(value)
+        except ValueError:
+            continue
+        if parsed > 0:
+            return parsed
+    return default
+
+
+def positive_int_env(name: str, default: int) -> int:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        return default
+    try:
+        parsed = int(value)
+    except ValueError:
+        return default
+    return parsed if parsed > 0 else default
+
+
+def int_env(name: str, default: int) -> int:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        return default
+
+
+def positive_float_env(name: str, default: float) -> float:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        return default
+    try:
+        parsed = float(value)
+    except ValueError:
+        return default
+    return parsed if parsed > 0 else default
+
+
+def choice_env(name: str, default: str, choices: Tuple[str, ...]) -> str:
+    value = os.environ.get(name, "").strip().lower()
+    return value if value in choices else default
+
+
+def adaptive_blocres_step(target_dim: int, requested_step: int) -> int:
+    if requested_step > 0:
+        return requested_step
+    if target_dim >= 768:
+        return 6
+    if target_dim >= 640:
+        return 5
+    if target_dim >= 512:
+        return 4
+    if target_dim >= 384:
+        return 2
+    return 1
+
+
+def adaptive_blocres_pad(target_dim: int, requested_pad: int) -> int:
+    if requested_pad >= 0:
+        return requested_pad
+    return 1
+
+
+def build_blocres_command(
+    *,
+    cutoff: float,
+    maxresolution: float,
+    step: int,
+    box: int,
+    pad: int,
+    sampling: float,
+    mask_map: Path,
+    input_map_1: Path,
+    input_map_2: Path,
+    output_map: Path,
+    nofill: bool,
+) -> List[str]:
+    command = [str(BLOCRES_BIN)]
+    if nofill:
+        command.append("-nofill")
+    command.extend(
+        [
+            "-smooth",
+            "-pad",
+            str(pad),
+            "-cutoff",
+            f"{cutoff:g}",
+            "-maxresolution",
+            f"{maxresolution:g}",
+            "-step",
+            str(step),
+            "-box",
+            str(box),
+            "-sampling",
+            f"{sampling},{sampling},{sampling}",
+            "-Mask",
+            str(mask_map),
+            str(input_map_1),
+            str(input_map_2),
+            str(output_map),
+        ]
+    )
+    return command
+
+
+def build_runtime_env(threads: int) -> Dict[str, str]:
+    env = os.environ.copy()
+    prepend_path = [
+        str(XMIPP_BIN),
+        str(BLOCRES_BIN.parent),
+        str(PHENIX_HOME / "bin"),
+        str(SCIPION_ENV / "bin"),
+    ]
+    prepend_ld = [
+        str(XMIPP_BUILD_ROOT / "src" / "xmipp"),
+        str(XMIPP_BUILD_ROOT / "src" / "xmippCore"),
+        str(XMIPP_BUILD_ROOT / "_deps" / "libcifpp-build"),
+        str(PHENIX_HOME / "lib"),
+        str(SCIPION_ENV / "lib"),
+    ]
+    env["PATH"] = ":".join(prepend_path + [env.get("PATH", "")])
+    env["LD_LIBRARY_PATH"] = ":".join(prepend_ld + [env.get("LD_LIBRARY_PATH", "")])
+    env["PYTHONPATH"] = ":".join([str(XMIPP_PYTHON), env.get("PYTHONPATH", "")])
+    env["SCIPION_CANCEL_XMIPP_BINDING_WARNING"] = "True"
+    env["OMP_NUM_THREADS"] = str(max(1, threads))
+    env["OPENBLAS_NUM_THREADS"] = str(max(1, threads))
+    env["MKL_NUM_THREADS"] = str(max(1, threads))
+    env["NUMEXPR_NUM_THREADS"] = str(max(1, threads))
+    env["VECLIB_MAXIMUM_THREADS"] = str(max(1, threads))
+    return env
+
+
+def copy_or_decompress(source: Path, dest: Path) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if source.suffix == ".gz":
+        with gzip.open(source, "rb") as src, dest.open("wb") as out:
+            shutil.copyfileobj(src, out)
+    else:
+        shutil.copy2(source, dest)
+    return dest
+
+
+def infer_sampling_and_origin(map_path: Path) -> Tuple[float, Tuple[float, float, float], Tuple[int, int, int]]:
+    with mrcfile.open(map_path, permissive=True) as handle:
+        voxel = handle.voxel_size
+        sampling = float(np.mean([float(voxel.x), float(voxel.y), float(voxel.z)]))
+        origin = tuple(float(v) for v in np.asarray(handle.header.origin).tolist())
+        shape = tuple(int(v) for v in handle.data.shape)
+    if sampling <= 0:
+        sampling = 1.0
+    return sampling, origin, shape
+
+
+def infer_map_grid(map_path: Path) -> Dict[str, object]:
+    with mrcfile.open(map_path, permissive=True) as handle:
+        voxel = handle.voxel_size
+        sampling = float(np.mean([float(voxel.x), float(voxel.y), float(voxel.z)]))
+        origin = tuple(float(v) for v in np.asarray(handle.header.origin).tolist())
+        shape_zyx = tuple(int(v) for v in handle.data.shape)
+        starts_xyz = (
+            int(handle.header.nxstart),
+            int(handle.header.nystart),
+            int(handle.header.nzstart),
+        )
+    if sampling <= 0:
+        sampling = 1.0
+    return {
+        "sampling": sampling,
+        "origin": origin,
+        "shape_zyx": shape_zyx,
+        "starts_xyz": starts_xyz,
+    }
+
+
+def write_mrc_grid(path: Path, data: np.ndarray, *, sampling: float, origin: Tuple[float, float, float], starts_xyz: Tuple[int, int, int]) -> Path:
+    with mrcfile.new(path, overwrite=True) as handle:
+        handle.set_data(np.asarray(data, dtype=np.float32))
+        handle.voxel_size = (sampling, sampling, sampling)
+        try:
+            handle.header.origin = origin
+        except Exception:
+            pass
+        handle.header.nxstart = int(starts_xyz[0])
+        handle.header.nystart = int(starts_xyz[1])
+        handle.header.nzstart = int(starts_xyz[2])
+        handle.update_header_from_data()
+        handle.update_header_stats()
+    return path
+
+
+def embed_map_to_cubic_grid(source_map: Path, out_path: Path, *, target_dim: int, target_sampling: float, target_origin: Tuple[float, float, float]) -> Path:
+    grid = infer_map_grid(source_map)
+    sampling = float(grid["sampling"])
+    origin = tuple(float(v) for v in grid["origin"])
+    shape_zyx = tuple(int(v) for v in grid["shape_zyx"])
+    starts_xyz = tuple(int(v) for v in grid["starts_xyz"])
+    if abs(sampling - target_sampling) > 1e-3:
+        raise RuntimeError(
+            f"Sampling mismatch while preparing cubic FSC-Q grids for {source_map}: "
+            f"{sampling} vs target {target_sampling}"
+        )
+    if any(abs(origin[idx] - target_origin[idx]) > 1e-3 for idx in range(3)):
+        raise RuntimeError(
+            f"Origin mismatch while preparing cubic FSC-Q grids for {source_map}: "
+            f"{origin} vs target {target_origin}"
+        )
+    if shape_zyx == (target_dim, target_dim, target_dim) and starts_xyz == (0, 0, 0):
+        shutil.copy2(source_map, out_path)
+        return out_path
+
+    with mrcfile.open(source_map, permissive=True) as handle:
+        data = np.asarray(handle.data, dtype=np.float32)
+
+    target = np.zeros((target_dim, target_dim, target_dim), dtype=np.float32)
+    nz, ny, nx = data.shape
+    x0, y0, z0 = starts_xyz
+    if x0 < 0 or y0 < 0 or z0 < 0:
+        raise RuntimeError(f"Negative map start indices are not supported for {source_map}: {starts_xyz}")
+    if z0 + nz > target_dim or y0 + ny > target_dim or x0 + nx > target_dim:
+        raise RuntimeError(
+            f"Map {source_map} does not fit inside target cubic grid {target_dim}: "
+            f"shape={shape_zyx}, starts={starts_xyz}"
+        )
+    target[z0 : z0 + nz, y0 : y0 + ny, x0 : x0 + nx] = data
+    return write_mrc_grid(out_path, target, sampling=target_sampling, origin=target_origin, starts_xyz=(0, 0, 0))
+
+
+def prepare_common_fscq_grids(full_map: Path, half_map_1: Path, half_map_2: Path, workdir: Path) -> Tuple[Path, Path, Path, Dict[str, object]]:
+    grids = {
+        "full_map": infer_map_grid(full_map),
+        "half_map_1": infer_map_grid(half_map_1),
+        "half_map_2": infer_map_grid(half_map_2),
+    }
+    samplings = [float(info["sampling"]) for info in grids.values()]
+    target_sampling = samplings[0]
+    if any(abs(value - target_sampling) > 1e-3 for value in samplings[1:]):
+        raise RuntimeError(f"Sampling mismatch across FSC-Q inputs: {samplings}")
+
+    origins = [tuple(float(v) for v in info["origin"]) for info in grids.values()]
+    target_origin = origins[0]
+    if any(any(abs(origin[idx] - target_origin[idx]) > 1e-3 for idx in range(3)) for origin in origins[1:]):
+        raise RuntimeError(f"Origin mismatch across FSC-Q inputs: {origins}")
+
+    def extent_for(info: Dict[str, object]) -> int:
+        shape_zyx = tuple(int(v) for v in info["shape_zyx"])
+        starts_xyz = tuple(int(v) for v in info["starts_xyz"])
+        return max(
+            starts_xyz[0] + shape_zyx[2],
+            starts_xyz[1] + shape_zyx[1],
+            starts_xyz[2] + shape_zyx[0],
+        )
+
+    target_dim = max(extent_for(info) for info in grids.values())
+
+    aligned_full = embed_map_to_cubic_grid(full_map, workdir / "vol_aligned.map", target_dim=target_dim, target_sampling=target_sampling, target_origin=target_origin)
+    aligned_half1 = embed_map_to_cubic_grid(half_map_1, workdir / "half1_aligned.map", target_dim=target_dim, target_sampling=target_sampling, target_origin=target_origin)
+    aligned_half2 = embed_map_to_cubic_grid(half_map_2, workdir / "half2_aligned.map", target_dim=target_dim, target_sampling=target_sampling, target_origin=target_origin)
+    return (
+        aligned_full,
+        aligned_half1,
+        aligned_half2,
+        {
+            "target_dim": target_dim,
+            "target_sampling": target_sampling,
+            "target_origin": target_origin,
+            "source_grids": grids,
+        },
+    )
+
+
+def write_mrc_like(reference_map: Path, out_path: Path, data: np.ndarray) -> Path:
+    with mrcfile.open(reference_map, permissive=True) as ref:
+        with mrcfile.new(out_path, overwrite=True) as handle:
+            handle.set_data(np.asarray(data, dtype=np.float32))
+            handle.voxel_size = ref.voxel_size
+            try:
+                handle.header.origin = ref.header.origin
+            except Exception:
+                pass
+            handle.update_header_from_data()
+            handle.update_header_stats()
+    return out_path
+
+
+def locate_existing(paths: List[Path]) -> Optional[Path]:
+    for path in paths:
+        if path.exists():
+            return path
+    return None
+
+
+def terminate_process(proc: subprocess.Popen[object]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except Exception:
+        proc.terminate()
+    try:
+        proc.wait(timeout=10)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        proc.kill()
+    proc.wait()
+
+
+def run_cmd(command: List[str], log_prefix: Path, env: Dict[str, str], timeout_seconds: int | None = None) -> Dict[str, object]:
+    log_prefix.parent.mkdir(parents=True, exist_ok=True)
+    stdout_log = log_prefix.with_suffix(".stdout.log")
+    stderr_log = log_prefix.with_suffix(".stderr.log")
+    timed_out = False
+    with stdout_log.open("w", encoding="utf-8") as out_handle, stderr_log.open("w", encoding="utf-8") as err_handle:
+        proc = subprocess.Popen(command, stdout=out_handle, stderr=err_handle, text=True, env=env, start_new_session=True)
+        try:
+            return_code = proc.wait(timeout=timeout_seconds if timeout_seconds and timeout_seconds > 0 else None)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            err_handle.write(f"\n[FSCQ_TIMEOUT] step exceeded timeout_seconds={timeout_seconds}; terminating process group.\n")
+            err_handle.flush()
+            terminate_process(proc)
+            return_code = TIMEOUT_RETURN_CODE
+    return {
+        "command": command,
+        "return_code": return_code,
+        "timed_out": timed_out,
+        "timeout_seconds": timeout_seconds,
+        "stdout_log": str(stdout_log),
+        "stderr_log": str(stderr_log),
+    }
+
+
+def run_parallel_cmds(
+    step_bundle: List[Tuple[str, List[str]]],
+    steps_dir: Path,
+    envs: Dict[str, Dict[str, str]],
+    timeout_seconds: int | None = None,
+) -> Dict[str, Dict[str, object]]:
+    running = []
+    results: Dict[str, Dict[str, object]] = {}
+    handles = {}
+    for step_name, command in step_bundle:
+        log_prefix = steps_dir / step_name
+        log_prefix.parent.mkdir(parents=True, exist_ok=True)
+        stdout_log = log_prefix.with_suffix(".stdout.log")
+        stderr_log = log_prefix.with_suffix(".stderr.log")
+        out_handle = stdout_log.open("w", encoding="utf-8")
+        err_handle = stderr_log.open("w", encoding="utf-8")
+        proc = subprocess.Popen(command, stdout=out_handle, stderr=err_handle, text=True, env=envs[step_name], start_new_session=True)
+        running.append((step_name, proc))
+        handles[step_name] = (out_handle, err_handle, stdout_log, stderr_log, command)
+
+    timed_out = False
+    deadline = time.monotonic() + timeout_seconds if timeout_seconds and timeout_seconds > 0 else None
+    while True:
+        if all(proc.poll() is not None for _, proc in running):
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            timed_out = True
+            for step_name, proc in running:
+                out_handle, err_handle, stdout_log, stderr_log, command = handles[step_name]
+                if proc.poll() is None:
+                    err_handle.write(f"\n[FSCQ_TIMEOUT] parallel bundle exceeded timeout_seconds={timeout_seconds}; terminating process group.\n")
+                    err_handle.flush()
+                    terminate_process(proc)
+            break
+        time.sleep(2)
+
+    for step_name, proc in running:
+        if proc.poll() is None:
+            terminate_process(proc)
+        return_code = proc.wait()
+        out_handle, err_handle, stdout_log, stderr_log, command = handles[step_name]
+        out_handle.close()
+        err_handle.close()
+        results[step_name] = {
+            "command": command,
+            "return_code": TIMEOUT_RETURN_CODE if timed_out and return_code not in (0, TIMEOUT_RETURN_CODE) else return_code,
+            "timed_out": timed_out,
+            "timeout_seconds": timeout_seconds,
+            "stdout_log": str(stdout_log),
+            "stderr_log": str(stderr_log),
+        }
+    return results
+
+
+def write_tsv(path: Path, rows: List[Dict[str, object]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not rows:
+        path.write_text("", encoding="utf-8")
+        return
+    headers = list(rows[0].keys())
+    lines = ["\t".join(headers)]
+    for row in rows:
+        lines.append("\t".join("" if row[h] is None else str(row[h]) for h in headers))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run an FSC-Q workflow based on the Scipion/Xmipp validate fsc-q steps.")
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--full-map", required=True)
+    parser.add_argument("--half-map-1", required=True)
+    parser.add_argument("--half-map-2", required=True)
+    parser.add_argument("--outdir", required=True)
+    parser.add_argument("--box", type=int, default=20)
+    parser.add_argument("--radius", type=float, default=0.8)
+    parser.add_argument("--threads", type=int, default=suggested_cpu_workers())
+    parser.add_argument("--setup-timeout-seconds", type=int, default=positive_int_env("FSCQ_SETUP_TIMEOUT_SECONDS", 7200))
+    parser.add_argument("--blocres-timeout-seconds", type=int, default=positive_int_env("FSCQ_BLOCRES_TIMEOUT_SECONDS", 64800))
+    parser.add_argument("--tail-timeout-seconds", type=int, default=positive_int_env("FSCQ_TAIL_TIMEOUT_SECONDS", 7200))
+    parser.add_argument("--maxresolution", type=float, default=positive_float_env("FSCQ_MAXRESOLUTION", 0.5))
+    parser.add_argument(
+        "--blocres-step",
+        type=int,
+        default=int_env("FSCQ_BLOCRES_STEP", 0),
+        help="Voxel interval for blocres sampling. Use 0 for an adaptive value based on the prepared grid size.",
+    )
+    parser.add_argument(
+        "--blocres-pad",
+        type=int,
+        default=int_env("FSCQ_BLOCRES_PAD", -1),
+        help="Bsoft blocres -pad value. Use -1 for the conservative default.",
+    )
+    parser.add_argument(
+        "--blocres-nofill-mode",
+        choices=("auto", "always", "never"),
+        default=choice_env("FSCQ_BLOCRES_NOFILL_MODE", "auto", ("auto", "always", "never")),
+        help="Whether to pass blocres -nofill. Auto uses -nofill when required by Bsoft mask+step constraints.",
+    )
+    args = parser.parse_args()
+
+    env = build_runtime_env(args.threads)
+    model = Path(args.model).resolve()
+    full_map = Path(args.full_map).resolve()
+    half_map_1 = Path(args.half_map_1).resolve()
+    half_map_2 = Path(args.half_map_2).resolve()
+    outdir = Path(args.outdir).resolve()
+    workdir = outdir / "work"
+    steps_dir = outdir / "steps"
+    outdir.mkdir(parents=True, exist_ok=True)
+    workdir.mkdir(parents=True, exist_ok=True)
+    steps_dir.mkdir(parents=True, exist_ok=True)
+
+    staged_model_pdb = workdir / "input_model.pdb"
+    chain_records = stage_model_for_pdb_tools(model, staged_model_pdb)
+    chain_mapping_path = write_chain_mapping(outdir / "fscq_chain_id_mapping.json", chain_records)
+    staged_full = copy_or_decompress(full_map, workdir / "vol.map")
+    staged_half1 = copy_or_decompress(half_map_1, workdir / "half1.map")
+    staged_half2 = copy_or_decompress(half_map_2, workdir / "half2.map")
+    requested_parameters = {
+        "box": args.box,
+        "radius": args.radius,
+        "threads": args.threads,
+        "requested_maxresolution": args.maxresolution,
+        "requested_blocres_step": args.blocres_step,
+        "requested_blocres_pad": args.blocres_pad,
+        "blocres_nofill_mode": args.blocres_nofill_mode,
+        "setup_timeout_seconds": args.setup_timeout_seconds,
+        "blocres_timeout_seconds": args.blocres_timeout_seconds,
+        "tail_timeout_seconds": args.tail_timeout_seconds,
+    }
+    try:
+        prepared_full, prepared_half1, prepared_half2, grid_info = prepare_common_fscq_grids(staged_full, staged_half1, staged_half2, workdir)
+    except Exception as exc:
+        summary = {
+            "status": "failed",
+            "failed_step": "prepare_common_fscq_grids",
+            "error": f"{type(exc).__name__}: {exc}",
+            "inputs": {
+                "model": str(model),
+                "full_map": str(full_map),
+                "half_map_1": str(half_map_1),
+                "half_map_2": str(half_map_2),
+                "staged_full_map": str(staged_full),
+                "staged_half_map_1": str(staged_half1),
+                "staged_half_map_2": str(staged_half2),
+            },
+            "parameters": requested_parameters,
+        }
+        (outdir / "fscq_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        return 2
+
+    sampling = float(grid_info["target_sampling"])
+    origin = tuple(float(v) for v in grid_info["target_origin"])
+    shape = tuple(int(v) for v in infer_map_grid(prepared_full)["shape_zyx"])
+    xdim = int(grid_info["target_dim"])
+    blocres_step = adaptive_blocres_step(xdim, args.blocres_step)
+    blocres_pad = adaptive_blocres_pad(xdim, args.blocres_pad)
+    maxresolution = args.maxresolution if args.maxresolution > 0 else 0.5
+    # Bsoft rejects -Mask combined with step > 1 unless -nofill is set.
+    blocres_mask_requires_nofill = blocres_step > 1
+    blocres_nofill = (
+        args.blocres_nofill_mode == "always"
+        or (args.blocres_nofill_mode == "auto" and (blocres_step == 1 or blocres_mask_requires_nofill))
+        or (args.blocres_nofill_mode == "never" and blocres_mask_requires_nofill)
+    )
+    blocres_threads = max(1, args.threads // 2)
+    fscq_parameters = {
+        "parameter_profile": "adaptive_blocres_v2",
+        **requested_parameters,
+        "maxresolution": maxresolution,
+        "effective_blocres_step": blocres_step,
+        "effective_blocres_pad": blocres_pad,
+        "effective_blocres_nofill": blocres_nofill,
+        "blocres_mask_requires_nofill": blocres_mask_requires_nofill,
+        "parallel_blocres_threads": blocres_threads,
+        "grid_target_dim": xdim,
+    }
+
+    step_results: Dict[str, object] = {}
+    pdb_volume_root = workdir / "pdb_volume"
+    pdb_volume_vol = Path(str(pdb_volume_root) + ".vol")
+    pdb_volume_map = workdir / "pdb_volume.map"
+    mask_vol = workdir / "mask.vol"
+    mask_map = workdir / "mask.map"
+    blocres_avg = workdir / "blocres_avg.map"
+    blocres_half = workdir / "blocres_half.map"
+    diff_vol = workdir / "diferencia.vol"
+    diff_map = workdir / "diferencia.map"
+    diff_norm_map = workdir / "diferencia_norm.map"
+    labeled_prefix = workdir / "fscq_struct"
+    labeled_norm_prefix = workdir / "fscq_struct_norm"
+    params_xmd = workdir / "params.xmd"
+    params2_xmd = workdir / "params2.xmd"
+
+    commands = {
+        "volume_from_pdb": [
+            "xmipp_volume_from_pdb",
+            "--centerPDB",
+            "-v",
+            "0",
+            "--sampling",
+            str(sampling),
+            "--size",
+            str(xdim),
+            "-i",
+            str(staged_model_pdb),
+            "-o",
+            str(pdb_volume_root),
+        ],
+        "volume_align": [
+            "xmipp_volume_align",
+            "--i1",
+            f"{prepared_full}:mrc",
+            "--i2",
+            str(pdb_volume_vol),
+            "--local",
+            "--apply",
+            str(pdb_volume_vol),
+        ],
+        "volume_convert": [
+            "xmipp_image_convert",
+            "-i",
+            str(pdb_volume_vol),
+            "-o",
+            str(pdb_volume_map),
+        ],
+        "mask_threshold": [
+            "xmipp_transform_threshold",
+            "-i",
+            f"{pdb_volume_map}:mrc",
+            "-o",
+            str(mask_vol),
+            "--select",
+            "below",
+            "0.02",
+            "--substitute",
+            "binarize",
+        ],
+        "mask_morphology": [
+            "xmipp_transform_morphology",
+            "-i",
+            str(mask_vol),
+            "-o",
+            str(mask_vol),
+            "--binaryOperation",
+            "dilation",
+            "--size",
+            "3",
+        ],
+        "mask_convert": [
+            "xmipp_image_convert",
+            "-i",
+            str(mask_vol),
+            "-o",
+            str(mask_map),
+        ],
+        "blocres_avg": build_blocres_command(
+            cutoff=0.67,
+            maxresolution=maxresolution,
+            step=blocres_step,
+            box=args.box,
+            pad=blocres_pad,
+            sampling=sampling,
+            mask_map=mask_map,
+            input_map_1=prepared_full,
+            input_map_2=pdb_volume_map,
+            output_map=blocres_avg,
+            nofill=blocres_nofill,
+        ),
+        "blocres_half": build_blocres_command(
+            cutoff=0.5,
+            maxresolution=maxresolution,
+            step=blocres_step,
+            box=args.box,
+            pad=blocres_pad,
+            sampling=sampling,
+            mask_map=mask_map,
+            input_map_1=prepared_half1,
+            input_map_2=prepared_half2,
+            output_map=blocres_half,
+            nofill=blocres_nofill,
+        ),
+        "difference": [
+            "xmipp_image_operate",
+            "-i",
+            f"{blocres_avg}:mrc",
+            "--minus",
+            f"{blocres_half}:mrc",
+            "-o",
+            str(diff_vol),
+        ],
+        "difference_convert": [
+            "xmipp_image_convert",
+            "-i",
+            str(diff_vol),
+            "-o",
+            str(diff_map),
+        ],
+        "label_fscq": [
+            "xmipp_pdb_label_from_volume",
+            "--pdb",
+            str(staged_model_pdb),
+            "--vol",
+            str(diff_map),
+            "--mask",
+            str(mask_vol),
+            "-o",
+            str(labeled_prefix),
+            "--sampling",
+            str(sampling),
+            "--origin",
+            "0",
+            "0",
+            "0",
+            "--radius",
+            str(args.radius),
+            "--md",
+            str(params_xmd),
+        ],
+        "label_fscq_normalized": [
+            "xmipp_pdb_label_from_volume",
+            "--pdb",
+            str(staged_model_pdb),
+            "--vol",
+            str(diff_norm_map),
+            "--mask",
+            str(mask_vol),
+            "-o",
+            str(labeled_norm_prefix),
+            "--sampling",
+            str(sampling),
+            "--origin",
+            "0",
+            "0",
+            "0",
+            "--radius",
+            str(args.radius),
+            "--md",
+            str(params2_xmd),
+        ],
+    }
+
+    ordered_steps = [
+        "volume_from_pdb",
+        "volume_align",
+        "volume_convert",
+        "mask_threshold",
+        "mask_morphology",
+        "mask_convert",
+        "difference",
+        "difference_convert",
+    ]
+
+    setup_steps = ordered_steps[:6]
+    tail_steps = ordered_steps[6:]
+
+    for step_name in setup_steps:
+        result = run_cmd(commands[step_name], steps_dir / step_name, env, timeout_seconds=args.setup_timeout_seconds)
+        step_results[step_name] = result
+        if int(result["return_code"]) != 0:
+            summary = {
+                "status": "failed",
+                "failed_step": step_name,
+                "step_results": step_results,
+                "inputs": {
+                    "model": str(model),
+                    "full_map": str(full_map),
+                    "half_map_1": str(half_map_1),
+                    "half_map_2": str(half_map_2),
+                    "prepared_full_map": str(prepared_full),
+                    "prepared_half_map_1": str(prepared_half1),
+                    "prepared_half_map_2": str(prepared_half2),
+                },
+                "parameters": fscq_parameters,
+            }
+            (outdir / "fscq_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+            return int(result["return_code"])
+
+    parallel_blocres = run_parallel_cmds(
+        [
+            ("blocres_avg", commands["blocres_avg"]),
+            ("blocres_half", commands["blocres_half"]),
+        ],
+        steps_dir,
+        {
+            "blocres_avg": build_runtime_env(blocres_threads),
+            "blocres_half": build_runtime_env(blocres_threads),
+        },
+        timeout_seconds=args.blocres_timeout_seconds,
+    )
+    for step_name in ("blocres_avg", "blocres_half"):
+        result = parallel_blocres[step_name]
+        step_results[step_name] = result
+        if int(result["return_code"]) != 0:
+            summary = {
+                "status": "failed",
+                "failed_step": step_name,
+                "step_results": step_results,
+                "inputs": {
+                    "model": str(model),
+                    "full_map": str(full_map),
+                    "half_map_1": str(half_map_1),
+                    "half_map_2": str(half_map_2),
+                    "prepared_full_map": str(prepared_full),
+                    "prepared_half_map_1": str(prepared_half1),
+                    "prepared_half_map_2": str(prepared_half2),
+                    "threads": args.threads,
+                },
+                "parameters": fscq_parameters,
+            }
+            (outdir / "fscq_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+            return int(result["return_code"])
+
+    for step_name in tail_steps:
+        result = run_cmd(commands[step_name], steps_dir / step_name, env, timeout_seconds=args.tail_timeout_seconds)
+        step_results[step_name] = result
+        if int(result["return_code"]) != 0:
+            summary = {
+                "status": "failed",
+                "failed_step": step_name,
+                "step_results": step_results,
+                "inputs": {
+                    "model": str(model),
+                    "full_map": str(full_map),
+                    "half_map_1": str(half_map_1),
+                    "half_map_2": str(half_map_2),
+                    "prepared_full_map": str(prepared_full),
+                    "prepared_half_map_1": str(prepared_half1),
+                    "prepared_half_map_2": str(prepared_half2),
+                    "threads": args.threads,
+                },
+                "parameters": fscq_parameters,
+            }
+            (outdir / "fscq_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+            return int(result["return_code"])
+
+    with mrcfile.open(diff_map, permissive=True) as diff_handle, mrcfile.open(blocres_half, permissive=True) as half_handle, mrcfile.open(mask_map, permissive=True) as mask_handle:
+        diff = np.asarray(diff_handle.data, dtype=np.float32)
+        half = np.asarray(half_handle.data, dtype=np.float32)
+        mask = np.asarray(mask_handle.data, dtype=np.float32)
+    norm = diff.copy()
+    valid = (mask > 0.001) & (half > 0.001)
+    norm[valid] = diff[valid] / half[valid]
+    write_mrc_like(diff_map, diff_norm_map, norm)
+
+    label_threads = max(1, args.threads // 2)
+    fscq_parameters["parallel_label_threads"] = label_threads
+    parallel_label = run_parallel_cmds(
+        [
+            ("label_fscq", commands["label_fscq"]),
+            ("label_fscq_normalized", commands["label_fscq_normalized"]),
+        ],
+        steps_dir,
+        {
+            "label_fscq": build_runtime_env(label_threads),
+            "label_fscq_normalized": build_runtime_env(label_threads),
+        },
+        timeout_seconds=args.tail_timeout_seconds,
+    )
+    for step_name in ("label_fscq", "label_fscq_normalized"):
+        result = parallel_label[step_name]
+        step_results[step_name] = result
+        if int(result["return_code"]) != 0:
+            summary = {
+                "status": "failed",
+                "failed_step": step_name,
+                "step_results": step_results,
+                "inputs": {
+                    "model": str(model),
+                    "full_map": str(full_map),
+                    "half_map_1": str(half_map_1),
+                    "half_map_2": str(half_map_2),
+                    "prepared_full_map": str(prepared_full),
+                    "prepared_half_map_1": str(prepared_half1),
+                    "prepared_half_map_2": str(prepared_half2),
+                },
+                "parameters": fscq_parameters,
+            }
+            (outdir / "fscq_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+            return int(result["return_code"])
+
+    labeled_pdb = locate_existing([Path(str(labeled_prefix)), Path(str(labeled_prefix) + ".pdb"), Path(str(labeled_prefix) + ".cif")])
+    labeled_norm_pdb = locate_existing([Path(str(labeled_norm_prefix)), Path(str(labeled_norm_prefix) + ".pdb"), Path(str(labeled_norm_prefix) + ".cif")])
+    if labeled_pdb is None or labeled_norm_pdb is None:
+        summary = {
+            "status": "failed",
+            "failed_step": "locate_labeled_outputs",
+            "step_results": step_results,
+            "notes": "xmipp_pdb_label_from_volume did not create the expected labeled structure outputs.",
+            "parameters": fscq_parameters,
+        }
+        (outdir / "fscq_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        return 2
+
+    final_pdb = outdir / "fscq_struct.pdb"
+    final_norm_pdb = outdir / "fscq_struct_norm.pdb"
+    shutil.copy2(labeled_pdb, final_pdb)
+    shutil.copy2(labeled_norm_pdb, final_norm_pdb)
+    try:
+        restored_structure = restore_scores_to_original_structure(
+            model,
+            final_pdb,
+            outdir / "fscq_struct.cif",
+            score_field="occ",
+            copy_occupancy=True,
+            copy_b_iso=True,
+        )
+        restored_norm_structure = restore_scores_to_original_structure(
+            model,
+            final_norm_pdb,
+            outdir / "fscq_struct_norm.cif",
+            score_field="occ",
+            copy_occupancy=True,
+            copy_b_iso=True,
+        )
+    except Exception as exc:
+        summary = {
+            "status": "failed",
+            "failed_step": "restore_original_chain_ids",
+            "step_results": step_results,
+            "notes": str(exc),
+            "parameters": fscq_parameters,
+        }
+        (outdir / "fscq_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        return 2
+
+    final_cif = outdir / "fscq_struct.cif"
+    final_norm_cif = outdir / "fscq_struct_norm.cif"
+    atom_rows = structure_to_atom_score_rows(restored_structure, score_field="occ")
+    atom_rows_norm = structure_to_atom_score_rows(restored_norm_structure, score_field="occ")
+    residue_rows = structure_to_residue_score_rows(restored_structure, score_field="occ")
+    residue_rows_norm = structure_to_residue_score_rows(restored_norm_structure, score_field="occ")
+    write_tsv(outdir / "fscq_atom_scores.tsv", atom_rows)
+    write_tsv(outdir / "fscq_residue_scores.tsv", residue_rows)
+    write_tsv(outdir / "fscq_atom_scores_normalized.tsv", atom_rows_norm)
+    write_tsv(outdir / "fscq_residue_scores_normalized.tsv", residue_rows_norm)
+
+    scores = [float(row["score"]) for row in atom_rows]
+    scores_norm = [float(row["score"]) for row in atom_rows_norm]
+    metrics = {
+        "mean_fscq": float(mean(scores)) if scores else None,
+        "abs_mean_fscq": float(mean(abs(v) for v in scores)) if scores else None,
+        "mean_fscq_normalized": float(mean(scores_norm)) if scores_norm else None,
+        "abs_mean_fscq_normalized": float(mean(abs(v) for v in scores_norm)) if scores_norm else None,
+        "total_atoms": len(scores),
+        "atoms_gt_0p5": sum(1 for v in scores if v > 0.5),
+        "atoms_lt_neg0p5": sum(1 for v in scores if v < -0.5),
+    }
+    metrics["fraction_gt_0p5"] = float(metrics["atoms_gt_0p5"] / metrics["total_atoms"]) if metrics["total_atoms"] else None
+    metrics["fraction_lt_neg0p5"] = float(metrics["atoms_lt_neg0p5"] / metrics["total_atoms"]) if metrics["total_atoms"] else None
+
+    outputs = {
+        "fscq_struct_pdb": str(final_pdb),
+        "fscq_struct_cif": str(final_cif),
+        "fscq_struct_norm_pdb": str(final_norm_pdb),
+        "fscq_struct_norm_cif": str(final_norm_cif),
+        "fscq_atom_scores_tsv": str(outdir / "fscq_atom_scores.tsv"),
+        "fscq_residue_scores_tsv": str(outdir / "fscq_residue_scores.tsv"),
+        "fscq_atom_scores_normalized_tsv": str(outdir / "fscq_atom_scores_normalized.tsv"),
+        "fscq_residue_scores_normalized_tsv": str(outdir / "fscq_residue_scores_normalized.tsv"),
+        "chain_mapping_json": str(chain_mapping_path),
+        "difference_map": str(diff_map),
+        "difference_norm_map": str(diff_norm_map),
+        "mask_map": str(mask_map),
+        "pdb_volume_map": str(pdb_volume_map),
+        "params_xmd": str(params_xmd),
+        "params2_xmd": str(params2_xmd),
+    }
+
+    summary = {
+        "status": "completed",
+        "inputs": {
+            "model": str(model),
+            "full_map": str(full_map),
+            "half_map_1": str(half_map_1),
+            "half_map_2": str(half_map_2),
+            "prepared_full_map": str(prepared_full),
+            "prepared_half_map_1": str(prepared_half1),
+            "prepared_half_map_2": str(prepared_half2),
+            "sampling": sampling,
+            "origin": origin,
+            "shape": shape,
+            "box": args.box,
+            "radius": args.radius,
+            "threads": args.threads,
+            "parallel_blocres_threads": blocres_threads,
+            "parallel_label_threads": label_threads,
+            "grid_info": grid_info,
+        },
+        "metrics": metrics,
+        "outputs": outputs,
+        "step_results": step_results,
+        "parameters": fscq_parameters,
+    }
+    (outdir / "fscq_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

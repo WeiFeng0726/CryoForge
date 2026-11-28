@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=cfhot_fscq
+#SBATCH --partition=cpu
+#SBATCH --qos=cpu96
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=32
+#SBATCH --mem=128G
+#SBATCH --time=36:00:00
+#SBATCH --array=0-2%3
+#SBATCH --output=@RUN_ROOT@/logs/%x-%A_%a.out
+#SBATCH --error=@RUN_ROOT@/logs/%x-%A_%a.err
+
+set -euo pipefail
+ROOT=@RUN_ROOT@
+source "${ROOT}/slurm/common_case.sh"
+require_cnode
+load_case_row "${ROOT}" "${SLURM_ARRAY_TASK_ID}"
+PY=@TOOLS_HOME@/.conda/envs/mapagent/bin/python
+OUT="${RUNTIME_ROOT}/runtime_qc/init/fscq"
+rm -rf "${OUT}"
+mkdir -p "${OUT}"
+source @TOOLS_HOME@/map_agent_suite/use_map_agent_suite.sh >/dev/null
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+export OPENBLAS_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+export MKL_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+
+"${PY}" @TOOLS_HOME@/map_agent_next_round_current/map_agent_suite/tools/run_fscq_xmipp.py \
+  --model "${RUNTIME_INPUTS}/modelangelo_init_runtime_canonical.pdb" \
+  --full-map "${RUNTIME_INPUTS}/emd_${EMD_ID}.map" \
+  --half-map-1 "${RUNTIME_INPUTS}/emd_${EMD_ID}_half_map_1.map" \
+  --half-map-2 "${RUNTIME_INPUTS}/emd_${EMD_ID}_half_map_2.map" \
+  --outdir "${OUT}" --threads "${SLURM_CPUS_PER_TASK}" --maxresolution "${RESOLUTION}" \
+  --setup-timeout-seconds 7200 --blocres-timeout-seconds 100800 --tail-timeout-seconds 7200
+
+sha256sum "${OUT}/fscq_summary.json" >"${OUT}/fscq_sha256.tsv"

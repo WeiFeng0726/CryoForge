@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Dict, List, Optional
+
+if __package__ in {None, ""}:
+    import sys
+
+    sys.path.append(str(Path(__file__).resolve().parent))
+
+from pdb_chain_compat import restore_scores_to_original_structure, stage_model_for_pdb_tools, structure_to_qscore_rows, write_chain_mapping
+
+
+def suggested_cpu_workers(default: int = 4) -> int:
+    for key in ("SLURM_CPUS_PER_TASK", "OMP_NUM_THREADS"):
+        value = os.environ.get(key, "").strip()
+        if not value:
+            continue
+        try:
+            parsed = int(value)
+        except ValueError:
+            continue
+        if parsed > 0:
+            return parsed
+    return default
+
+
+def copy_or_decompress(source: Path, dest: Path) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if source.suffix == ".gz":
+        with gzip.open(source, "rb") as src, dest.open("wb") as out:
+            shutil.copyfileobj(src, out)
+        return dest
+    shutil.copy2(source, dest)
+    return dest
+
+
+def parse_metrics(stdout_text: str) -> Dict[str, Optional[float]]:
+    patterns = {
+        "overall_average_q": r"overall average Q:\s*([0-9.+-Ee]+)",
+        "average_q_score": r"average\s+Q-score\s+([0-9.+-Ee]+)\s+for sigma",
+        "expected_q_score": r"expected Q-score\s+([0-9.+-Ee]+)\s+at",
+    }
+    parsed: Dict[str, Optional[float]] = {}
+    for key, pattern in patterns.items():
+        match = re.search(pattern, stdout_text)
+        parsed[key] = float(match.group(1)) if match else None
+    return parsed
+
+
+def model_stem(model_name: str) -> str:
+    lower = model_name.lower()
+    for suffix in (".cif", ".mmcif", ".pdb", ".ent"):
+        if lower.endswith(suffix):
+            return model_name[: -len(suffix)]
+    return Path(model_name).stem
+
+
+def write_tsv(path: Path, rows: List[Dict[str, object]]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not rows:
+        path.write_text("", encoding="utf-8")
+        return path
+    headers = list(rows[0].keys())
+    lines = ["\t".join(headers)]
+    for row in rows:
+        lines.append("\t".join("" if row[h] is None else str(row[h]) for h in headers))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def locate_scored_model(workdir: Path, staged_model_pdb: Path, staged_map: Path) -> Optional[Path]:
+    candidates = [
+        workdir / f"{staged_model_pdb.name}__Q__{staged_map.name}.pdb",
+        workdir / f"{staged_model_pdb.name}__Q__{staged_map.name}.cif",
+        workdir / f"{staged_model_pdb.stem}__Q__{staged_map.name}.pdb",
+        workdir / f"{staged_model_pdb.stem}__Q__{staged_map.name}.cif",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    wildcard = sorted(workdir.glob(f"{staged_model_pdb.stem}*__Q__*"))
+    return wildcard[0] if wildcard else None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run UCSF Chimera + MapQ and summarize Q-score outputs.")
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--full-map", required=True)
+    parser.add_argument("--outdir", required=True)
+    parser.add_argument("--resolution", type=float, default=3.0)
+    parser.add_argument("--np", type=int, default=suggested_cpu_workers())
+    args = parser.parse_args()
+
+    model = Path(args.model).resolve()
+    full_map = Path(args.full_map).resolve()
+    outdir = Path(args.outdir).resolve()
+    workdir = outdir / "work"
+    workdir.mkdir(parents=True, exist_ok=True)
+
+    staged_model = workdir / "input_model.pdb"
+    chain_records = stage_model_for_pdb_tools(model, staged_model)
+    chain_mapping_path = write_chain_mapping(outdir / "qscore_chain_id_mapping.json", chain_records)
+
+    map_name = full_map.name[:-3] if full_map.name.endswith(".gz") else full_map.name
+    staged_map = workdir / map_name
+    copy_or_decompress(full_map, staged_map)
+
+    model_arg = f"pdb={staged_model}"
+    command = [
+        "qscore_mapq",
+        model_arg,
+        f"map={staged_map}",
+        f"res={args.resolution}",
+        f"np={args.np}",
+    ]
+
+    stdout_log = outdir / "qscore_wrapper.stdout.log"
+    stderr_log = outdir / "qscore_wrapper.stderr.log"
+    with stdout_log.open("w", encoding="utf-8") as out_handle, stderr_log.open("w", encoding="utf-8") as err_handle:
+        result = subprocess.run(command, cwd=str(workdir), stdout=out_handle, stderr=err_handle, text=True)
+
+    stdout_text = stdout_log.read_text(encoding="utf-8", errors="ignore")
+    stderr_text = stderr_log.read_text(encoding="utf-8", errors="ignore")
+    scored_model = locate_scored_model(workdir, staged_model, staged_map)
+    residue_candidates = [
+        workdir / f"{staged_model.name}_All.txt",
+        workdir / f"{model_stem(staged_model.name)}_All.txt",
+    ]
+    residue_table = next((path for path in residue_candidates if path.exists()), None)
+    restored_model_cif = None
+    restored_residue_table = None
+    qscore_rows: List[Dict[str, object]] = []
+    restore_error = None
+    if scored_model and scored_model.exists():
+        try:
+            restored_model_cif = outdir / "qscore_scored_model.cif"
+            restored_structure = restore_scores_to_original_structure(
+                model,
+                scored_model,
+                restored_model_cif,
+                score_field="b_iso",
+                copy_b_iso=True,
+            )
+            qscore_rows = structure_to_qscore_rows(restored_structure)
+            restored_residue_table = write_tsv(outdir / "qscore_residue_scores.tsv", qscore_rows)
+        except Exception as exc:  # pragma: no cover - external tool / structure mismatch
+            restore_error = str(exc)
+            restored_model_cif = None
+            restored_residue_table = None
+            qscore_rows = []
+    metrics = parse_metrics(stdout_text)
+    has_metrics = any(value is not None for value in metrics.values())
+    if not has_metrics and qscore_rows:
+        mean_q = sum(float(row["q_score"]) for row in qscore_rows) / len(qscore_rows)
+        metrics["overall_average_q"] = mean_q
+        metrics["average_q_score"] = mean_q
+        has_metrics = True
+    trusted_residue_table = residue_table or restored_residue_table
+    hard_error = ("Error while processing" in stderr_text or "Traceback" in stderr_text) and trusted_residue_table is None and not has_metrics
+    effective_return_code = result.returncode
+    status = "completed"
+    final_residue_table = residue_table or restored_residue_table
+    if effective_return_code != 0 or hard_error or (not has_metrics and final_residue_table is None):
+        status = "failed"
+        if effective_return_code == 0:
+            effective_return_code = 2
+
+    summary = {
+        "status": status,
+        "return_code": effective_return_code,
+        "command": command,
+        "inputs": {
+            "model": str(model),
+            "full_map": str(full_map),
+            "staged_model": str(staged_model),
+            "staged_map": str(staged_map),
+            "resolution": args.resolution,
+            "np": args.np,
+        },
+        "metrics": metrics,
+        "outputs": {
+            "scored_model_cif": str(restored_model_cif) if restored_model_cif else (str(scored_model) if scored_model and scored_model.exists() else None),
+            "normalized_scored_model": str(scored_model) if scored_model and scored_model.exists() else None,
+            "per_residue_txt": str(final_residue_table) if final_residue_table else None,
+            "native_per_residue_txt": str(residue_table) if residue_table else None,
+            "restored_per_residue_tsv": str(restored_residue_table) if restored_residue_table else None,
+            "chain_mapping_json": str(chain_mapping_path),
+            "stdout_log": str(stdout_log),
+            "stderr_log": str(stderr_log),
+        },
+        "notes": {
+            "stderr_preview": stderr_text[:2000] if stderr_text else "",
+            "restore_error": restore_error,
+        },
+    }
+    (outdir / "qscore_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    return effective_return_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

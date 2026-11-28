@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""Audit repair magnitude, protected interfaces, and post hoc gold agreement."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable, Mapping
+
+import gemmi
+import numpy as np
+from Bio.Align import PairwiseAligner
+
+
+AA3_TO_1 = {
+    "ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C",
+    "GLN": "Q", "GLU": "E", "GLY": "G", "HIS": "H", "ILE": "I",
+    "LEU": "L", "LYS": "K", "MET": "M", "PHE": "F", "PRO": "P",
+    "SER": "S", "THR": "T", "TRP": "W", "TYR": "Y", "VAL": "V",
+    "MSE": "M", "SEC": "U", "PYL": "O",
+}
+BACKBONE = {"N", "CA", "C", "O"}
+
+
+@dataclass
+class ChainRecord:
+    name: str
+    residues: list[gemmi.Residue]
+    sequence: str
+
+
+def read_structure(path: Path) -> gemmi.Structure:
+    structure = gemmi.read_structure(str(path))
+    structure.remove_alternative_conformations()
+    if not len(structure):
+        raise ValueError(f"empty_structure:{path}")
+    return structure
+
+
+def protein_chains(structure: gemmi.Structure) -> list[ChainRecord]:
+    records: list[ChainRecord] = []
+    for chain in structure[0]:
+        residues = [residue for residue in chain if residue.name.upper() in AA3_TO_1]
+        if residues:
+            records.append(
+                ChainRecord(
+                    name=chain.name,
+                    residues=residues,
+                    sequence="".join(AA3_TO_1[residue.name.upper()] for residue in residues),
+                )
+            )
+    return records
+
+
+def alignment_map(reference: ChainRecord, query: ChainRecord) -> tuple[dict[int, int], int, float]:
+    aligner = PairwiseAligner(mode="global")
+    aligner.match_score = 2.0
+    aligner.mismatch_score = -1.0
+    aligner.open_gap_score = -3.0
+    aligner.extend_gap_score = -0.5
+    alignment = aligner.align(reference.sequence, query.sequence)[0]
+    mapping: dict[int, int] = {}
+    identical = 0
+    aligned = 0
+    for ref_block, query_block in zip(alignment.aligned[0], alignment.aligned[1]):
+        ref_start, ref_end = map(int, ref_block)
+        query_start, query_end = map(int, query_block)
+        length = min(ref_end - ref_start, query_end - query_start)
+        for offset in range(length):
+            ref_index = ref_start + offset
+            query_index = query_start + offset
+            mapping[query_index] = ref_index
+            aligned += 1
+            identical += reference.sequence[ref_index] == query.sequence[query_index]
+    identity = identical / aligned if aligned else 0.0
+    return mapping, identical, identity
+
+
+def assign_chains(model: list[ChainRecord], gold: list[ChainRecord]) -> list[tuple[ChainRecord, ChainRecord, dict[int, int]]]:
+    candidates: list[tuple[int, float, int, int, dict[int, int]]] = []
+    for model_index, model_chain in enumerate(model):
+        for gold_index, gold_chain in enumerate(gold):
+            mapping, identical, identity = alignment_map(gold_chain, model_chain)
+            candidates.append((identical, identity, model_index, gold_index, mapping))
+    assigned_model: set[int] = set()
+    assigned_gold: set[int] = set()
+    result: list[tuple[ChainRecord, ChainRecord, dict[int, int]]] = []
+    for identical, identity, model_index, gold_index, mapping in sorted(candidates, reverse=True):
+        if model_index in assigned_model or gold_index in assigned_gold:
+            continue
+        if identical < 3 or identity < 0.25:
+            continue
+        assigned_model.add(model_index)
+        assigned_gold.add(gold_index)
+        result.append((model[model_index], gold[gold_index], mapping))
+    return result
+
+
+def atom_position(residue: gemmi.Residue, name: str) -> np.ndarray | None:
+    atom = residue.find_atom(name, "*")
+    if atom is None:
+        return None
+    return np.array([atom.pos.x, atom.pos.y, atom.pos.z], dtype=float)
+
+
+def kabsch(model: np.ndarray, reference: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    model_center = model.mean(axis=0)
+    reference_center = reference.mean(axis=0)
+    left = model - model_center
+    right = reference - reference_center
+    u, _singular, vt = np.linalg.svd(left.T @ right)
+    rotation = u @ vt
+    if np.linalg.det(rotation) < 0:
+        u[:, -1] *= -1
+        rotation = u @ vt
+    translation = reference_center - model_center @ rotation
+    return rotation, translation
+
+
+def count_breaks(chains: list[ChainRecord]) -> int:
+    breaks = 0
+    for chain in chains:
+        for left, right in zip(chain.residues, chain.residues[1:]):
+            left_num = int(left.seqid.num)
+            right_num = int(right.seqid.num)
+            if right_num != left_num + 1:
+                breaks += 1
+                continue
+            carbon = atom_position(left, "C")
+            nitrogen = atom_position(right, "N")
+            if carbon is None or nitrogen is None or np.linalg.norm(carbon - nitrogen) > 2.0:
+                breaks += 1
+    return breaks
+
+
+def gold_metrics(label: str, model_path: Path, gold_path: Path) -> dict[str, object]:
+    model_chains = protein_chains(read_structure(model_path))
+    gold_chains = protein_chains(read_structure(gold_path))
+    assignments = assign_chains(model_chains, gold_chains)
+    model_points: list[np.ndarray] = []
+    gold_points: list[np.ndarray] = []
+    matched_model_residues = 0
+    matched_gold: set[tuple[str, int]] = set()
+    chain_rows: list[str] = []
+    for model_chain, gold_chain, mapping in assignments:
+        chain_rows.append(f"{model_chain.name}->{gold_chain.name}")
+        for model_index, gold_index in mapping.items():
+            model_ca = atom_position(model_chain.residues[model_index], "CA")
+            gold_ca = atom_position(gold_chain.residues[gold_index], "CA")
+            if model_ca is None or gold_ca is None:
+                continue
+            model_points.append(model_ca)
+            gold_points.append(gold_ca)
+            matched_model_residues += 1
+            matched_gold.add((gold_chain.name, gold_index))
+    model_ca_total = sum(atom_position(residue, "CA") is not None for chain in model_chains for residue in chain.residues)
+    gold_ca_total = sum(atom_position(residue, "CA") is not None for chain in gold_chains for residue in chain.residues)
+    rmsd = None
+    if len(model_points) >= 3:
+        model_array = np.vstack(model_points)
+        gold_array = np.vstack(gold_points)
+        rotation, translation = kabsch(model_array, gold_array)
+        aligned = model_array @ rotation + translation
+        rmsd = float(np.sqrt(np.mean(np.sum((aligned - gold_array) ** 2, axis=1))))
+    return {
+        "model_label": label,
+        "model_path": str(model_path.resolve()),
+        "protein_chain_count": len(model_chains),
+        "protein_ca_count": model_ca_total,
+        "ca_break_count": count_breaks(model_chains),
+        "matched_ca_count": matched_model_residues,
+        "gold_ca_count": gold_ca_total,
+        "gold_ca_coverage_fraction": len(matched_gold) / gold_ca_total if gold_ca_total else "",
+        "model_ca_matched_fraction": matched_model_residues / model_ca_total if model_ca_total else "",
+        "unmatched_model_ca_count": max(0, model_ca_total - matched_model_residues),
+        "global_aligned_ca_rmsd_A": "" if rmsd is None else rmsd,
+        "chain_correspondence": ";".join(chain_rows),
+        "deposited_gold_used_at_runtime": "false",
+    }
+
+
+def direct_residue_map(path: Path) -> dict[tuple[str, int], gemmi.Residue]:
+    result: dict[tuple[str, int], gemmi.Residue] = {}
+    for chain in protein_chains(read_structure(path)):
+        for residue in chain.residues:
+            result[(chain.name, int(residue.seqid.num))] = residue
+    return result
+
+
+def sidechain_rmsd(before: gemmi.Residue, after: gemmi.Residue) -> float | None:
+    before_atoms = {
+        atom.name.strip(): np.array([atom.pos.x, atom.pos.y, atom.pos.z])
+        for atom in before if atom.element.name != "H" and atom.name.strip() not in BACKBONE
+    }
+    after_atoms = {
+        atom.name.strip(): np.array([atom.pos.x, atom.pos.y, atom.pos.z])
+        for atom in after if atom.element.name != "H" and atom.name.strip() not in BACKBONE
+    }
+    common = sorted(set(before_atoms) & set(after_atoms))
+    if not common:
+        return None
+    return float(np.sqrt(np.mean([np.sum((before_atoms[name] - after_atoms[name]) ** 2) for name in common])))
+
+
+def repair_footprint(init_path: Path, final_path: Path) -> tuple[dict[str, object], set[tuple[str, int]]]:
+    before = direct_residue_map(init_path)
+    after = direct_residue_map(final_path)
+    added = set(after) - set(before)
+    removed = set(before) - set(after)
+    moved_ca: set[tuple[str, int]] = set()
+    moved_sidechain: set[tuple[str, int]] = set()
+    completed_sidechain: set[tuple[str, int]] = set()
+    for key in set(before) & set(after):
+        before_ca = atom_position(before[key], "CA")
+        after_ca = atom_position(after[key], "CA")
+        if before_ca is not None and after_ca is not None and np.linalg.norm(before_ca - after_ca) >= 0.5:
+            moved_ca.add(key)
+        sc_rmsd = sidechain_rmsd(before[key], after[key])
+        if sc_rmsd is not None and sc_rmsd >= 1.0:
+            moved_sidechain.add(key)
+        before_sc = sum(atom.element.name != "H" and atom.name.strip() not in BACKBONE for atom in before[key])
+        after_sc = sum(atom.element.name != "H" and atom.name.strip() not in BACKBONE for atom in after[key])
+        if after_sc > before_sc:
+            completed_sidechain.add(key)
+    edited = added | removed | moved_ca | moved_sidechain | completed_sidechain
+    return {
+        "added_residue_count": len(added),
+        "removed_residue_count": len(removed),
+        "shared_residues_ca_moved_ge_0p5A": len(moved_ca),
+        "shared_residues_sidechain_rmsd_ge_1A": len(moved_sidechain),
+        "sidechain_completed_residue_count": len(completed_sidechain),
+        "unique_edited_residue_count": len(edited),
+    }, edited
+
+
+def read_qscore(path: Path) -> dict[tuple[str, int], float]:
+    values: dict[tuple[str, int], float] = {}
+    if not path.exists():
+        return values
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            try:
+                values[(row["chain_id"].strip(), int(float(row["residue_index"])))] = float(row["q_score"])
+            except (KeyError, TypeError, ValueError):
+                continue
+    return values
+
+
+def heavy_atoms_by_residue(residues: Mapping[tuple[str, int], gemmi.Residue], chain: str) -> list[tuple[tuple[str, int], np.ndarray]]:
+    atoms: list[tuple[tuple[str, int], np.ndarray]] = []
+    for key, residue in residues.items():
+        if key[0] != chain:
+            continue
+        for atom in residue:
+            if atom.element.name == "H":
+                continue
+            atoms.append((key, np.array([atom.pos.x, atom.pos.y, atom.pos.z], dtype=float)))
+    return atoms
+
+
+def interface_residues(residues: Mapping[tuple[str, int], gemmi.Residue], left: str, right: str, cutoff: float = 5.0) -> set[tuple[str, int]]:
+    left_atoms = heavy_atoms_by_residue(residues, left)
+    right_atoms = heavy_atoms_by_residue(residues, right)
+    contacts: set[tuple[str, int]] = set()
+    if not left_atoms or not right_atoms:
+        return contacts
+    cell = cutoff
+    grid: dict[tuple[int, int, int], list[tuple[tuple[str, int], np.ndarray]]] = {}
+    for key, position in right_atoms:
+        index = tuple(np.floor(position / cell).astype(int))
+        grid.setdefault(index, []).append((key, position))
+    for left_key, position in left_atoms:
+        center = np.floor(position / cell).astype(int)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for right_key, other in grid.get(tuple(center + [dx, dy, dz]), []):
+                        if np.linalg.norm(position - other) <= cutoff:
+                            contacts.add(left_key)
+                            contacts.add(right_key)
+    return contacts
+
+
+def mean(values: Iterable[float]) -> float | str:
+    selected = list(values)
+    return sum(selected) / len(selected) if selected else ""
+
+
+def interface_audit(
+    init_path: Path,
+    final_path: Path,
+    interface_text: str,
+    init_qscore_path: Path,
+    final_qscore_path: Path,
+    edited: set[tuple[str, int]],
+) -> list[dict[str, object]]:
+    init = direct_residue_map(init_path)
+    final = direct_residue_map(final_path)
+    init_q = read_qscore(init_qscore_path)
+    final_q = read_qscore(final_qscore_path)
+    rows: list[dict[str, object]] = []
+    for token in filter(None, (part.strip() for part in interface_text.split(";"))):
+        left, right = token.split("-", 1)
+        target = interface_residues(init, left, right) | interface_residues(final, left, right)
+        common = target & set(init) & set(final)
+        protected = 0
+        for key in common:
+            init_ca = atom_position(init[key], "CA")
+            final_ca = atom_position(final[key], "CA")
+            ca_stable = init_ca is not None and final_ca is not None and np.linalg.norm(init_ca - final_ca) < 0.5
+            q_stable = key not in init_q or key not in final_q or final_q[key] >= init_q[key] - 0.02
+            protected += ca_stable and q_stable
+        rows.append(
+            {
+                "interface": token,
+                "runtime_defined_interface_residue_count": len(target),
+                "common_interface_residue_count": len(common),
+                "edited_interface_residue_count": len(target & edited),
+                "protected_interface_residue_count": protected,
+                "protected_interface_fraction": protected / len(common) if common else "",
+                "initial_interface_mean_qscore": mean(init_q[key] for key in target if key in init_q),
+                "final_interface_mean_qscore": mean(final_q[key] for key in target if key in final_q),
+                "deposited_gold_used_at_runtime": "false",
+            }
+        )
+    return rows
+
+
+def write_tsv(path: Path, rows: Iterable[Mapping[str, object]]) -> None:
+    rows = list(rows)
+    columns: list[str] = []
+    for row in rows:
+        for column in row:
+            if column not in columns:
+                columns.append(column)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sample-id", required=True)
+    parser.add_argument("--init", type=Path, required=True)
+    parser.add_argument("--final", type=Path, required=True)
+    parser.add_argument("--deposited-gold", type=Path, required=True)
+    parser.add_argument("--important-interfaces", required=True)
+    parser.add_argument("--init-qscore", type=Path, required=True)
+    parser.add_argument("--final-qscore", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    args = parser.parse_args()
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    model_rows = [
+        gold_metrics("initial_model", args.init, args.deposited_gold),
+        gold_metrics("CryoForge_post_QC", args.final, args.deposited_gold),
+    ]
+    footprint, edited = repair_footprint(args.init, args.final)
+    footprint.update(
+        {
+            "sample_id": args.sample_id,
+            "init_model_path": str(args.init.resolve()),
+            "final_model_path": str(args.final.resolve()),
+            "runtime_gold_used": "false",
+        }
+    )
+    interfaces = interface_audit(
+        args.init,
+        args.final,
+        args.important_interfaces,
+        args.init_qscore,
+        args.final_qscore,
+        edited,
+    )
+    for row in model_rows:
+        row["sample_id"] = args.sample_id
+        row["audit_scope"] = "post_hoc_only"
+    for row in interfaces:
+        row["sample_id"] = args.sample_id
+        row["audit_scope"] = "runtime_evidence_protection_audit"
+
+    write_tsv(args.output_dir / "model_to_deposited_gold_metrics.tsv", model_rows)
+    write_tsv(args.output_dir / "repair_footprint.tsv", [footprint])
+    write_tsv(args.output_dir / "important_interface_protection.tsv", interfaces)
+    payload = {
+        "sample_id": args.sample_id,
+        "model_metrics": model_rows,
+        "repair_footprint": footprint,
+        "important_interface_count": len(interfaces),
+        "runtime_gold_used": False,
+        "deposited_gold_use": "post_hoc_only_after_final_promotion",
+    }
+    (args.output_dir / "audit_summary.json").write_text(
+        json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+    )
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,203 @@
+"""Isolated historical protocol, scheduled per case with failure propagation."""
+from datetime import datetime, timezone
+from pathlib import Path
+import csv
+import re
+import subprocess
+import sys
+
+from prepare_historical import AF, OLD, PY, ROOT, read, save, sha
+from submit_main import PHASES
+from rescue_step import EXECUTE, QC, COMPOSE, FINAL
+
+N=30
+ARR=f'0-{N-1}'
+INIT='phase02_modelangelo_with_sequence.sbatch'
+QC0='phase04_runtime_qc.sbatch'
+FSCQ='phase05_fscq.sbatch'
+EXTRA=('prepare_initial_model_jobs.py','prepare_runtime_assets.py','stage1_connectivity_core.py',
+       'summarize_stage1_connectivity_v2.py','prepare_unresolved_rescue_round.py','prepare_inputs.py')
+STAGES=(INIT,QC0,FSCQ,*PHASES,EXECUTE,QC,COMPOSE,FINAL)
+MANIFEST=ROOT/'SUBMISSION.json'
+BASELINE=ROOT.with_name('cryoforge_fresh18_historical_continuation_20261113')
+ADAPTERS=('preflight18.py','cpu_batch18.py','rescue18.py','status18.py','rescue_step.py',
+          'copy_map_input.py','chain_probe.py','prepare_historical.py','submit18.py','submit_main.py',
+          'gpu_lane18.py','initialize18.py','intake18.py','intake.py','verify_qc.py')
+
+
+def accounting_gpu():
+    a=subprocess.check_output(['squeue','-u','@SITE_USER@','-h','-t','RUNNING,CONFIGURING','-o','%b'],text=True)
+    return sum(int(x) for x in re.findall(r'gres:gpu(?::[^:,\s]+)?:(\d+)',a))
+
+
+def prepare_sources():
+    shortlist=read(ROOT/'SHORTLIST.json')['cases']
+    if (len(shortlist)!=N or len({x['pdb'] for x in shortlist})!=N or len({x['emd'] for x in shortlist})!=N
+            or not all(x['files_reachable'] for x in shortlist)):
+        raise ValueError('Unexpected shortlist size or overlap')
+    specs=[dict(x,emd=x['emd'].removeprefix('EMD-')) for x in shortlist]
+    save(ROOT/'cohort.json',specs)
+    with (ROOT/'case_manifest.tsv').open('x',newline='') as f:
+        w=csv.writer(f,delimiter='\t',lineterminator='\n')
+        w.writerow(('case_id','priority','pdb_id','emd_id','resolution_A','sample_id','scientific_focus',
+                    'expected_chain_count','expected_modeled_residues','chain_roles','important_interfaces'))
+        for i,r in enumerate(specs,1):
+            sample=f"EMD_{r['emd']}__PDB_{r['pdb'].lower()}"
+            w.writerow((r['pdb'],i,r['pdb'],r['emd'],r['resolution'],sample,'exploratory follow-up',
+                        r['chains'],r['residues'],'NONE','NONE'))
+    for s in ('logs','slurm','scripts'):(ROOT/s).mkdir()
+    common='slurm/common_case.sh'
+    (ROOT/common).write_bytes((OLD/common).read_bytes())
+    branch={common:sha(ROOT/common)}
+    original={str(OLD/common):sha(OLD/common)}
+    names=set(EXTRA); resources={}
+    external={AF,Path('@TOOLS_HOME@/map_agent_suite/initial_model/generate_initial_model.py'),
+              Path('@TOOLS_HOME@/.conda/envs/modelangelo311/bin/model_angelo')}
+    for name in STAGES:
+        rel='slurm/'+name
+        source=OLD/rel
+        before=source.read_text()
+        if before.count('ROOT='+str(OLD)+'\n')!=1:
+            raise ValueError('Unexpected historical root in '+name)
+        script=before.replace(str(OLD),str(ROOT))
+        names.update(re.findall(r'\$\{ROOT\}/scripts/([\w.-]+)',script))
+        if name==EXECUTE:
+            old='rescue_round_v1_20260810/panels/${SAMPLE_ID}'
+            assert script.count(old)==1
+            script=script.replace(old,'rescue_round_v1_20260810/${SAMPLE_ID}/panels/${SAMPLE_ID}')
+        if name==FINAL:
+            old='--important-interfaces "${IMPORTANT_INTERFACES}"'
+            assert script.count(old)==1
+            script=script.replace(old,'--important-interfaces ""')
+        with (ROOT/rel).open('x') as f:f.write(script)
+        subprocess.run(['bash','-n',str(ROOT/rel)],check=True)
+        original[str(source)]=sha(source); branch[rel]=sha(ROOT/rel)
+        resources[name]=[l.split(maxsplit=1)[1] for l in before.splitlines() if l.startswith(
+            ('#SBATCH --cpus-per-task=','#SBATCH --mem=','#SBATCH --time='))]
+        for p in re.findall(r'/(?:home|opt|storage)/[\w./-]+',before):
+            x=Path(p)
+            if x.is_file() and (x.suffix in ('.py','.sh') or x.name=='coot-mini-rsr'):
+                external.add(x)
+            if ('gnn_rl_runs' in p or 'stage0_safety_weighted_q_' in p) and x.is_dir():
+                external.update(y for y in x.iterdir() if y.is_file() and y.suffix in ('.pt','.pth','.json','.py','.pkl'))
+    for name in names:
+        rel='scripts/'+name
+        src=OLD/rel
+        raw=src.read_bytes()
+        if name=='prepare_unresolved_rescue_round.py':
+            assert raw.count(str(OLD).encode())==1
+            raw=raw.replace(str(OLD).encode(),str(ROOT).encode())
+        elif str(OLD).encode() in raw:
+            raise ValueError('Unexpected historical path in '+name)
+        (ROOT/rel).write_bytes(raw)
+        compile(raw,str(ROOT/rel),'exec')
+        original[str(src)]=sha(src); branch[rel]=sha(ROOT/rel)
+    builder=ROOT/'scripts/prepare_initial_model_jobs.py'
+    subprocess.run([PY,str(builder),'--manifest',str(ROOT/'case_manifest.tsv'),'--root',str(ROOT)],
+                   check=True,stdout=subprocess.DEVNULL)
+    requests={q['request_path']:sha(Path(q['request_path'])) for q in read(ROOT/'initial_model_job_manifest.json')}
+    lock=dict(archive=original,branch=branch,external={str(p):sha(p) for p in sorted(external)},
+        requests=requests,resources=resources,
+        input_files={n:sha(ROOT/n) for n in ('cohort.json','case_manifest.tsv','SHORTLIST.json','intake18.py','intake.py','initialize18.py')},
+        changes='new root/scheduling, per-case rescue folders, no prespecified offline interface list; historical decisions and QC unchanged')
+    previous_plan=read(BASELINE/'SUBMISSION.json')
+    baseline_path=BASELINE/'ARCHIVED_SOURCE_LOCK.json'
+    if sha(baseline_path)!=previous_plan['source_sha256']:
+        raise ValueError('Historical continuation source-lock receipt does not match')
+    baseline=read(baseline_path)
+    for key in ('archive','external'):
+        if baseline[key]!=lock[key]:
+            raise ValueError('Archived sources differ from the verified continuation: '+key)
+    for name,digest in baseline['branch'].items():
+        source=BASELINE/name
+        if sha(source)!=digest or source.read_bytes().replace(str(BASELINE).encode(),str(ROOT).encode())!=(ROOT/name).read_bytes():
+            raise ValueError('Frozen stage differs beyond the work directory: '+name)
+    lock['verified_against']=dict(path=str(baseline_path),sha256=sha(baseline_path))
+    save(ROOT/'ARCHIVED_SOURCE_LOCK.json',lock)
+    save(ROOT/'RESCUE_SOURCE_LOCK.json',{str(ROOT/k):v for k,v in branch.items()} | original |
+         lock['external'] | {str(ROOT/'case_manifest.tsv'):lock['input_files']['case_manifest.tsv']})
+    return lock
+
+
+def launch(plan,name,wrap,opts,dep=None,gpu=False,array=None,any_exit=False):
+    cmd=['sbatch','--parsable','--job-name=cf_func30_'+name,'--chdir='+str(ROOT),
+         '--output='+str(ROOT/'logs/%x_%A_%a.out'),'--error='+str(ROOT/'logs/%x_%A_%a.err')]
+    cmd+=(['--partition=a100','--qos=a100g2','--gres=gpu:a100:1'] if gpu else
+          ['--account=@SLURM_ACCOUNT@','--partition=cpu','--qos=cpu96'])
+    if array:cmd+=['--array='+array]
+    if dep:
+        cmd+=['--dependency='+('afterany:' if any_exit else 'aftercorr:')+dep]
+        if not any_exit:cmd+=['--kill-on-invalid-dep=yes']
+    cmd+=opts+['--wrap=exec '+PY+' -B '+wrap]
+    job=subprocess.check_output(cmd,text=True).strip().split(';')[0]
+    plan['jobs'].append(dict(phase=name,job=job,array=array,argv=cmd))
+    save(MANIFEST,plan)
+    print(name,job,flush=True)
+    return job
+
+
+def initial():
+    if MANIFEST.exists() or (ROOT/'ARCHIVED_SOURCE_LOCK.json').exists():
+        raise RuntimeError('Existing submission must not be duplicated')
+    used=accounting_gpu()
+    if used+2>8:
+        raise RuntimeError(f'GPU cap would be exceeded: current {used}')
+    lock=prepare_sources()
+    lockfile=ROOT/'ADAPTER_SOURCE_LOCK.json'
+    for name in ADAPTERS:
+        compile((ROOT/name).read_bytes(),name,'exec')
+    save(lockfile,{n:sha(ROOT/n) for n in ADAPTERS})
+    plan=dict(utc=datetime.now(timezone.utc).isoformat(),n=N,source_sha256=sha(ROOT/'ARCHIVED_SOURCE_LOCK.json'),
+              adapter_sha256=sha(lockfile),gpu_in_use_at_submission=used,gpu_concurrency=2,jobs=[])
+    save(MANIFEST,plan)
+    job=launch(plan,'intake','intake18.py "$SLURM_ARRAY_TASK_ID"',
+               ['--cpus-per-task=2','--mem=12G','--time=03:00:00'],array=ARR+'%4')
+    gpu_lanes()
+
+
+def gpu_lanes():
+    plan=read(MANIFEST)
+    phases=[j['phase'] for j in plan['jobs']]
+    if phases not in (['intake'],['intake','modelangelo_0']):
+        raise RuntimeError('Unexpected submissions; will not duplicate GPU jobs')
+    if accounting_gpu()+2>8:
+        raise RuntimeError('Current GPU use plus lane reservation would exceed 8')
+    lock=read(ROOT/'ARCHIVED_SOURCE_LOCK.json')
+    checked_sha=sha(ROOT/'ARCHIVED_SOURCE_LOCK.json')
+    if checked_sha!=plan['source_sha256']:
+        raise ValueError('Source lock changed')
+    plan['gpu_lane_sha256']=sha(ROOT/'gpu_lane18.py')
+    for lane in range(len(phases)-1,2):
+        launch(plan,f'modelangelo_{lane}',f'gpu_lane18.py {lane}',lock['resources'][INIT],
+               dep=plan['jobs'][0]['job'],gpu=True,any_exit=True)
+
+
+def downstream():
+    plan=read(MANIFEST)
+    lock=read(ROOT/'ARCHIVED_SOURCE_LOCK.json')
+    assert sha(ROOT/'ARCHIVED_SOURCE_LOCK.json')==plan['source_sha256']
+    groups=(('initial_qc',128,64),('stage1',96,113),('connectivity_rescue',96,78),
+            ('stage23',96,174),('rescue_final',128,289))
+    expected=['intake','modelangelo_0','modelangelo_1']+[g[0] for g in groups]+['report']
+    names=[j['phase'] for j in plan['jobs']]
+    if names!=expected[:len(names)] or not 3<=len(names)<len(expected):
+        raise RuntimeError('Unexpected queue or already submitted')
+    lockfile=ROOT/'ADAPTER_SOURCE_LOCK.json'
+    frozen={n:sha(ROOT/n) for n in ADAPTERS}
+    if sha(lockfile)!=plan['adapter_sha256'] or read(lockfile)!=frozen:
+        raise RuntimeError('Existing adapter lock differs')
+    dep=(':'.join(j['job'] for j in plan['jobs'][1:3]) if len(names)==3 else plan['jobs'][-1]['job'])
+    for name,mem,hours in groups[len(names)-3:]:
+        dep=launch(plan,name,'cpu_batch18.py '+name+' "$SLURM_ARRAY_TASK_ID"',
+                   ['--cpus-per-task=32',f'--mem={mem}G',f'--time={hours}:00:00'],
+                   dep=dep,array=ARR+'%2',any_exit=name=='initial_qc')
+    launch(plan,'report','status18.py --write',['--cpus-per-task=1','--mem=8G','--time=00:25:00'],
+           dep=':'.join(j['job'] for j in plan['jobs']),any_exit=True)
+
+
+if __name__=='__main__':
+    def start():
+        initial()
+        downstream()
+
+    {'start':start,'initial':initial,'gpu':gpu_lanes,'downstream':downstream}[sys.argv[1]]()

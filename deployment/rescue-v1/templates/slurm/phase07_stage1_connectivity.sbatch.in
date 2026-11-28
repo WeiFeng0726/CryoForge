@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=cfhot_s1
+#SBATCH --partition=cpu
+#SBATCH --qos=cpu96
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=32
+#SBATCH --mem=96G
+#SBATCH --time=72:00:00
+#SBATCH --array=0-2%3
+#SBATCH --output=@RUN_ROOT@/logs/%x-%A_%a.out
+#SBATCH --error=@RUN_ROOT@/logs/%x-%A_%a.err
+
+set -euo pipefail
+ROOT=@RUN_ROOT@
+source "${ROOT}/slurm/common_case.sh"
+require_cnode
+load_case_row "${ROOT}" "${SLURM_ARRAY_TASK_ID}"
+PY=@TOOLS_HOME@/.conda/envs/mapagent/bin/python
+MODEL="${RUNTIME_INPUTS}/modelangelo_init_runtime_canonical.pdb"
+FASTA="${RUNTIME_INPUTS}/runtime_chain_sequences.fasta"
+PRIOR="${RUNTIME_INPUTS}/af_composite_init_placed.pdb"
+MAP="${RUNTIME_INPUTS}/emd_${EMD_ID}.map"
+HALF1="${RUNTIME_INPUTS}/emd_${EMD_ID}_half_map_1.map"
+HALF2="${RUNTIME_INPUTS}/emd_${EMD_ID}_half_map_2.map"
+EVIDENCE="${RUNTIME_ROOT}/runtime_evidence_initial"
+OUT="${RUNTIME_ROOT}/stage1_connectivity"
+SCOPE="${OUT}/scope_trim"
+ALLGAP="${OUT}/all_gap"
+PANEL="${OUT}/stage1_base_panel.tsv"
+rm -rf "${OUT}"
+mkdir -p "${SCOPE}" "${ALLGAP}"
+
+source @TOOLS_HOME@/apps/phenix-2.0-5936-cuda12/phenix_env.sh
+source @TOOLS_HOME@/map_agent_next_round_current/env_next_round.sh >/dev/null
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+export OPENBLAS_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+export MKL_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+
+"${PY}" "${ROOT}/scripts/prepare_stage1_panel.py" \
+  --sample-id "${SAMPLE_ID}" --resolution "${RESOLUTION}" --model "${MODEL}" \
+  --fasta "${FASTA}" --prior "${PRIOR}" --full-map "${MAP}" \
+  --half-map-1 "${HALF1}" --half-map-2 "${HALF2}" --sample-dir "${SAMPLE_DIR}" --output "${PANEL}"
+
+SCOPE_CANDIDATE="${SCOPE}/scope_trim_candidate.pdb"
+SCOPE_EVENTS="${SCOPE}/scope_trim_events.tsv"
+set +e
+"${PY}" "${ROOT}/scripts/trim_outside_sequence_regions.py" \
+  --model "${MODEL}" --regions "${EVIDENCE}/runtime_region_candidates.tsv" \
+  --output-model "${SCOPE_CANDIDATE}" --events-tsv "${SCOPE_EVENTS}"
+TRIM_RC=$?
+set -e
+START_MODEL="${MODEL}"
+SCOPE_STATUS=no_applicable_scope_trim
+if [[ "${TRIM_RC}" -eq 0 && -s "${SCOPE_EVENTS}" && "$(wc -l < "${SCOPE_EVENTS}")" -gt 1 ]]; then
+  mkdir -p "${SCOPE}/candidate_qc/qscore" "${SCOPE}/postqc"
+  (
+    source @TOOLS_HOME@/map_agent_suite/use_map_agent_suite.sh >/dev/null
+    "${PY}" @TOOLS_HOME@/map_agent_next_round_current/map_agent_suite/tools/run_qscore_mapq.py \
+      --model "${SCOPE_CANDIDATE}" --full-map "${MAP}" --outdir "${SCOPE}/candidate_qc/qscore" \
+      --resolution "${RESOLUTION}" --np "${SLURM_CPUS_PER_TASK}"
+  )
+  "${PY}" "${ROOT}/scripts/evaluate_stage1_trim_postqc.py" \
+    --regions "${EVIDENCE}/runtime_region_candidates.tsv" --events "${SCOPE_EVENTS}" \
+    --before-qscore "${RUNTIME_ROOT}/runtime_qc/init/qscore/qscore_residue_scores.tsv" \
+    --before-qscore-summary "${RUNTIME_ROOT}/runtime_qc/init/qscore/qscore_summary.json" \
+    --after-qscore-summary "${SCOPE}/candidate_qc/qscore/qscore_summary.json" \
+    --output "${SCOPE}/postqc/stage1_trim_postqc.tsv"
+  if "${PY}" - "${SCOPE}/postqc/stage1_trim_postqc.tsv" <<'PY'
+import csv, sys
+rows=list(csv.DictReader(open(sys.argv[1]), delimiter='\t'))
+raise SystemExit(0 if rows and all(r.get('promoted','').lower()=='true' for r in rows) else 1)
+PY
+  then
+    START_MODEL="${SCOPE_CANDIDATE}"
+    SCOPE_STATUS=validated_improved
+  else
+    SCOPE_STATUS=rollback_protected
+  fi
+fi
+
+"${PY}" "${ROOT}/scripts/run_stage1_all_gap_sequential_fill_qc.py" \
+  --base-panel "${PANEL}" --sample-id "${SAMPLE_ID}" --init-mode with_sequence \
+  --start-model "${START_MODEL}" --output-dir "${ALLGAP}" \
+  --composite-script @TOOLS_HOME@/map_agent_next_round_current/map_agent_suite/region_actions/expert_actions/run_targeted_gap_fill_composite_panel_v2.py \
+  --targeted-gap-script @TOOLS_HOME@/map_agent_next_round_current/map_agent_suite/region_actions/expert_actions/run_targeted_gap_fill_action_v2.py \
+  --coot-script @TOOLS_HOME@/map_agent_next_round_current/map_agent_suite/region_actions/expert_actions/run_coot_expert_action.py \
+  --python "${PY}" --coot-mini-rsr /opt/ccpem-1.6.0/bin/coot-mini-rsr \
+  --max-events 10000 --max-missing-residues 12 --max-window-residues 20 \
+  --residual-rsr-pass-limit 4 --coot-timeout-seconds 600 --allow-low-confidence-linear \
+  --geometry-gate-script "${ROOT}/scripts/evaluate_stage1_local_geometry_gate.py" \
+  --backbone-rescue-script "${ROOT}/scripts/make_stage1_backbone_rescue.py"
+
+cp "${ALLGAP}/all_gap_repaired_model.cif" "${OUT}/stage1_post_qc_model.cif"
+"${PY}" - "${OUT}" "${SCOPE_STATUS}" <<'PY'
+import json, sys
+from pathlib import Path
+out=Path(sys.argv[1]); gap=json.loads((out/'all_gap/all_gap_summary.json').read_text())
+summary={
+  'sample_id': gap['sample_id'],
+  'scope_trim_status': sys.argv[2],
+  'initial_gap_count': gap['initial_gap_count'],
+  'attempted_gap_count': gap['attempted_event_count'],
+  'accepted_gap_count': gap['accepted_event_count'],
+  'rejected_gap_count': gap['rejected_event_count'],
+  'remaining_short_gap_count': gap['remaining_gap_count'],
+  'stage1_model': str((out/'stage1_post_qc_model.cif').resolve()),
+  'runtime_gold_used': False,
+}
+(out/'stage1_summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+print(json.dumps(summary,indent=2))
+PY
+find "${OUT}" -type f -print0 | sort -z | xargs -0 sha256sum >"${OUT}/stage1_sha256.tsv"

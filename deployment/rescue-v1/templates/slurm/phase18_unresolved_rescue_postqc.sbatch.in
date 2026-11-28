@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=cfhot_rescue_qc
+#SBATCH --partition=cpu
+#SBATCH --qos=cpu96
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=64G
+#SBATCH --time=36:00:00
+#SBATCH --array=0-8%6
+#SBATCH --output=@RUN_ROOT@/logs/%x-%A_%a.out
+#SBATCH --error=@RUN_ROOT@/logs/%x-%A_%a.err
+
+set -euo pipefail
+ROOT=@RUN_ROOT@
+source "${ROOT}/slurm/common_case.sh"
+require_cnode
+
+CASE_INDEX=$((SLURM_ARRAY_TASK_ID / 3))
+STAGE=$((SLURM_ARRAY_TASK_ID % 3 + 1))
+load_case_row "${ROOT}" "${CASE_INDEX}"
+
+PY=@TOOLS_HOME@/.conda/envs/mapagent/bin/python
+RUNROOT="${RUNTIME_ROOT}/unresolved_rescue_v1/stage${STAGE}"
+BATCH="${RUNROOT}/batch"
+ROUND=$(printf '%03d' "${STAGE}")
+RAW="${BATCH}/workspace/repair_loop/action_outcomes.tsv"
+SELECTED="${BATCH}/workspace/repair_loop/rounds/round_${ROUND}/selected_actions.tsv"
+OUT="${RUNROOT}/postqc"
+MAP="${RUNTIME_INPUTS}/emd_${EMD_ID}.map"
+HALF1="${RUNTIME_INPUTS}/emd_${EMD_ID}_half_map_1.map"
+HALF2="${RUNTIME_INPUTS}/emd_${EMD_ID}_half_map_2.map"
+PRIOR="${RUNTIME_INPUTS}/af_composite_init_placed.pdb"
+mkdir -p "${OUT}/candidates"
+
+if [[ ! -s "${RAW}" ]] || [[ ! -s "${SELECTED}" ]]; then
+  printf '{"sample_id":"%s","stage":%s,"status":"missing_execution_outputs"}\n' "${SAMPLE_ID}" "${STAGE}" \
+    >"${OUT}/postqc_missing.json"
+  exit 0
+fi
+
+source @TOOLS_HOME@/apps/phenix-2.0-5936-cuda12/phenix_env.sh
+source @TOOLS_HOME@/map_agent_suite/use_map_agent_suite.sh >/dev/null
+export OMP_NUM_THREADS=4
+export OPENBLAS_NUM_THREADS=4
+export MKL_NUM_THREADS=4
+
+if [[ "${STAGE}" -eq 1 ]]; then
+  "${PY}" "${ROOT}/scripts/reclassify_stage1_rescue_qc.py" \
+    --raw-outcomes "${RAW}" --selected-actions "${SELECTED}" \
+    --full-map "${MAP}" --half-map-1 "${HALF1}" --half-map-2 "${HALF2}" \
+    --prior-model "${PRIOR}" \
+    --connectivity-gate-script "${ROOT}/scripts/evaluate_stage1_connectivity_gate.py" \
+    --geometry-gate-script "${ROOT}/scripts/evaluate_stage1_local_geometry_gate.py" \
+    --output-root "${OUT}/candidates" \
+    --output "${OUT}/stage1_rescue_outcomes.deployable.tsv" \
+    --summary "${OUT}/stage1_rescue_summary.json" --python "${PY}"
+else
+  "${PY}" "${ROOT}/scripts/run_deployable_candidate_qc_batch.py" \
+    --outcomes "${RAW}" --full-map "${MAP}" --half-map-1 "${HALF1}" --half-map-2 "${HALF2}" \
+    --halfmap-script "${ROOT}/scripts/compute_residue_halfmap_proxy.py" \
+    --single-row-script "${ROOT}/scripts/run_team41_stage2_deployable_candidate_qc.py" \
+    --output-root "${OUT}/candidates" --workers 4 --threads-per-worker 4
+  if [[ "${STAGE}" -eq 2 ]]; then
+    BASE_MODEL="${RUNTIME_ROOT}/stage1_connectivity_v2/stage1_connectivity_v2_post_qc_model.cif"
+    BASE_QC="${RUNTIME_ROOT}/stage1_postqc_after_connectivity_v2"
+    "${PY}" "${ROOT}/scripts/reclassify_team41_stage2_deployable_qc.py" \
+      --raw-outcomes "${RAW}" --selected-actions "${SELECTED}" \
+      --baseline-model "${BASE_MODEL}" \
+      --baseline-geometry "${BASE_QC}/residue_geometry" \
+      --baseline-qscore "${BASE_QC}/qscore/qscore_residue_scores.tsv" \
+      --baseline-halfmap "${BASE_QC}/halfmap_proxy/residue_halfmap_density_proxy.tsv" \
+      --candidate-qc-root "${OUT}/candidates" \
+      --raw-qc-attempt-root "${BATCH}/workspace/repair_loop/rounds/round_${ROUND}/qc_attempts" \
+      --output "${OUT}/stage2_rescue_outcomes.deployable.tsv" \
+      --summary "${OUT}/stage2_rescue_summary.json"
+  else
+    BASE_MODEL="${RUNTIME_ROOT}/stage2_final_after_connectivity_v2/stage2_post_qc_model.cif"
+    BASE_QC="${RUNTIME_ROOT}/stage2_postqc_after_connectivity_v2"
+    "${PY}" "${ROOT}/scripts/reclassify_team41_stage3_deployable_qc.py" \
+      --raw-outcomes "${RAW}" --selected-actions "${SELECTED}" \
+      --baseline-model "${BASE_MODEL}" \
+      --baseline-geometry "${BASE_QC}/residue_geometry" \
+      --baseline-qscore "${BASE_QC}/qscore/qscore_residue_scores.tsv" \
+      --baseline-halfmap "${BASE_QC}/halfmap_proxy/residue_halfmap_density_proxy.tsv" \
+      --candidate-qc-root "${OUT}/candidates" \
+      --raw-qc-attempt-root "${BATCH}/workspace/repair_loop/rounds/round_${ROUND}/qc_attempts" \
+      --output "${OUT}/stage3_rescue_outcomes.deployable.tsv" \
+      --summary "${OUT}/stage3_rescue_summary.json" --map-evidence-mode full_half
+  fi
+fi
+date -Is >"${OUT}/postqc_complete.txt"
+

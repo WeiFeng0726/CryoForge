@@ -1,0 +1,121 @@
+"""Report all cases from Slurm and scientific receipts, without filtering holds."""
+from collections import Counter
+from datetime import datetime
+import csv
+import re
+import subprocess
+import sys
+
+from prepare_historical import ROOT, read, save
+
+
+def maybe(path):
+    return read(path) if path.is_file() else {}
+
+
+def states(plan):
+    ids=','.join(x['job'] for x in plan['jobs'] if x['phase']!='report')
+    result={}
+    out=subprocess.check_output(['sacct','-n','-X','-P','-j',ids,'--format=JobID%80,State%40'],text=True)
+    for line in out.splitlines():
+        job,state=line.split('|')
+        state=state.split()[0].rstrip('+')
+        rng=re.fullmatch(r'(\d+)_\[([0-9,-]+)(?:%\d+)?\]',job)
+        if not rng:
+            result[job]=state
+            continue
+        for item in rng[2].split(','):
+            start,_,stop=item.partition('-')
+            for i in range(int(start),int(stop or start)+1):
+                result[f'{rng[1]}_{i}']=state
+    return result
+
+
+def action_counts(runtime):
+    results={}
+    for label,p,keys in (
+        ('stage1','stage1_connectivity/stage1_summary.json',('attempted_gap_count','accepted_gap_count','rejected_gap_count','remaining_short_gap_count','scope_trim_status')),
+        ('connectivity_rescue','stage1_connectivity_v2/stage1_connectivity_v2_summary.json',('attempted_events','accepted_events','remaining_actionable_events')),
+        *((f'stage{s}',f'stage{s}_deployable_after_connectivity_v2/stage{s}_deployable_summary.json',
+           ('input_rows','accepted_rows','outcome_counts')) for s in (2,3)),
+        *((f'rescue_stage{s}',f'unresolved_rescue_v1/final/compose_stage{s}/compose_summary.json',
+           None) for s in (1,2,3))):
+        summary=maybe(runtime/p)
+        if summary:
+            results[label]={k:summary[k] for k in (keys or summary.keys()) if k in summary}
+    for s,folder in ((2,'stage2_final_after_connectivity_v2'),(3,'cryoforge_v1_final_after_connectivity_v2')):
+        if maybe(runtime/folder/'compose/no_action_summary.json').get(f'selected_stage{s}_actions')==0:
+            results[f'stage{s}']=dict(input_rows=0,accepted_rows=0)
+    return results
+
+
+def row(idx,case,jobs,slurm,terminal):
+    pdb,emd=case['pdb'],case['emd']
+    sample=ROOT/'samples'/f'EMD_{emd}__PDB_{pdb.lower()}'
+    runtime=sample/'cryoforge_v1_runtime'
+    intake=ROOT/'inputs'/pdb
+    model=ROOT/'initializers'/pdb
+    out=dict(pdb=pdb,emd='EMD-'+emd,resolution_A=case['resolution'],map_verified=False,modelangelo_ready=False,
+             initial_qc_completed=False,status='queued',phase='map_intake',reason='',retained_edited_residues=None)
+    out['map_verified']=(intake/'READY.json').is_file()
+    out['modelangelo_ready']=(model/'READY.json').is_file()
+    out['actions']=action_counts(runtime)
+    for directory,phase,job in ((intake,'map_intake',jobs['intake']+'_'+str(idx)),
+                               (model,'modelangelo',jobs.get(f'modelangelo_{idx%2}'))):
+        doc=maybe(directory/'ERROR.json')
+        if doc:
+            return dict(out,status='technical_hold',phase=phase,reason=doc['reason'])
+        if not (directory/'READY.json').is_file():
+            s=slurm.get(job,'UNKNOWN')
+            active=s in ('PENDING','RUNNING','CONFIGURING','COMPLETING')
+            if terminal or not active and s!='UNKNOWN':
+                return dict(out,status='technical_hold',phase=phase,reason=f'Slurm {s}; missing success receipt')
+            return dict(out,status='running' if s=='RUNNING' else 'queued',phase=phase,reason=f'Slurm {s}')
+    for group in ('initial_qc','stage1','connectivity_rescue','stage23','rescue_final'):
+        s=slurm.get(jobs.get(group,'')+'_'+str(idx),'UNKNOWN')
+        doc=maybe(ROOT/'case_status'/pdb/(group+'.json'))
+        status=doc.get('status')
+        phase=doc.get('phase',doc.get('phases',[{}])[-1].get('phase',group) if doc.get('phases') else group)
+        if status=='completed':
+            if group=='initial_qc':
+                out['initial_qc_completed']=True
+            continue
+        if status in ('technical_hold','qc_hold'):
+            return dict(out,status=status,phase=phase,reason=doc.get('reason',''))
+        if terminal or s in ('FAILED','TIMEOUT','CANCELLED','OUT_OF_MEMORY','NODE_FAIL','PREEMPTED'):
+            return dict(out,status='technical_hold',phase=phase,reason=f'Slurm {s}; stage not completed')
+        return dict(out,status='running' if s=='RUNNING' else 'queued',phase=phase,reason=f'Slurm {s}')
+    final=runtime/'unresolved_rescue_v1'
+    audit=sample/'posthoc_only/unresolved_rescue_v1_final_audit/audit_summary.json'
+    if not all(p.is_file() and p.stat().st_size for p in (audit,final/'final_qc_and_audit_sha256.tsv',
+            final/'final/compose_complete.txt',final/'final/CryoForge_postQC_rescue_v1.cif')):
+        return dict(out,status='technical_hold',phase='final_audit',reason='Missing final model or QC audit')
+    summary=read(audit)
+    n=summary['repair_footprint']['unique_edited_residue_count']
+    return dict(out,status='completed_retained_edits' if n else 'completed_no_reportable_edit',
+                phase='final_audit',retained_edited_residues=n,final_model=str(final/'final/CryoForge_postQC_rescue_v1.cif'),
+                posthoc_audit=str(audit),repair_footprint=summary['repair_footprint'])
+
+
+def main(write=False):
+    plan=read(ROOT/'SUBMISSION.json')
+    jobs={r['phase']:r['job'] for r in plan['jobs']}
+    slurm=states(plan)
+    rows=[row(i,c,jobs,slurm,write) for i,c in enumerate(read(ROOT/'cohort.json'))]
+    out=dict(timestamp=datetime.now().astimezone().isoformat(),n=len(rows),
+             counts=dict(Counter(r['status'] for r in rows)),jobs=jobs,cases=rows)
+    if write:
+        save(ROOT/'FINAL_STATUS.json',out)
+        keys=('pdb','emd','resolution_A','map_verified','modelangelo_ready','initial_qc_completed','status',
+              'phase','reason','retained_edited_residues','final_model','posthoc_audit')
+        with (ROOT/'FINAL_STATUS.tsv').open('w',newline='') as f:
+            writer=csv.DictWriter(f,keys,delimiter='\t',extrasaction='ignore')
+            writer.writeheader()
+            writer.writerows(rows)
+    print(out['timestamp'],out['counts'],jobs)
+    for r in rows:
+        print(r['pdb'],r['status'],r['phase'],r['reason'],sep='\t')
+
+
+if __name__=='__main__':
+    main('--write' in sys.argv[1:])

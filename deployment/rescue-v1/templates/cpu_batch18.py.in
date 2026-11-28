@@ -1,0 +1,134 @@
+"""Run original CPU phases in bounded groups without changing action budgets."""
+from datetime import datetime, timezone
+import os
+import socket
+import subprocess
+import sys
+
+from prepare_historical import ROOT, PY, checked, read, save
+from submit18 import COMPOSE, EXECUTE, FINAL, FSCQ, PHASES, QC, QC0
+from verify_qc import verify_phase04
+
+
+GROUPS={
+    'initial_qc':('preflight',QC0,FSCQ),
+    'stage1':PHASES[:3],
+    'connectivity_rescue':PHASES[3:5],
+    'stage23':PHASES[5:],
+    'rescue_final':('prepare',EXECUTE,QC,COMPOSE,FINAL),
+}
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def task_command(phase,idx,offset,resources):
+    if phase in ('preflight','prepare'):
+        hours,cpus=(3,4) if phase=='preflight' else (.5,2)
+    else:
+        args=dict(x.removeprefix('--').split('=',1) for x in resources[phase])
+        h,m,s=map(int,args['time'].split(':'))
+        hours=h+m/60+s/3600
+        cpus=int(args['cpus-per-task'])
+    env=dict(os.environ,SLURM_CPUS_PER_TASK=str(cpus),SLURM_ARRAY_TASK_ID=str(idx),
+             OMP_NUM_THREADS=str(cpus),OPENBLAS_NUM_THREADS=str(cpus),MKL_NUM_THREADS=str(cpus))
+    if phase in ('prepare',EXECUTE,QC,COMPOSE,FINAL):
+        cmd=[PY,'-B',str(ROOT/'rescue18.py'),phase,str(idx)]
+        if offset is not None:
+            cmd.append(str(offset))
+    elif phase=='preflight':
+        cmd=[PY,'-B',str(ROOT/'cpu_batch18.py'),'preflight',str(idx)]
+    else:
+        cmd=['bash',str(ROOT/'slurm'/phase)]
+    return ['timeout','--kill-after=60s',str(round(hours*3600))+'s',*cmd],env
+
+
+def paths(idx):
+    case=read(ROOT/'cohort.json')[idx]
+    return case,ROOT/'samples'/f"EMD_{case['emd']}__PDB_{case['pdb'].lower()}"
+
+
+def batch(group,idx):
+    case,sample=paths(idx)
+    if group=='preflight':
+        from preflight18 import run
+        run(case,sample)
+        return
+    if not os.getenv('SLURM_JOB_ID') or not socket.gethostname().startswith('cnode'):
+        raise RuntimeError('Requires allocated cnode CPU')
+    folder=ROOT/'case_status'/case['pdb']
+    folder.mkdir(parents=True,exist_ok=True)
+    receipt=folder/(group+'.json')
+    if receipt.exists():
+        raise RuntimeError('Existing run must not be duplicated')
+    details=dict(status='running',utc=now(),job=os.environ['SLURM_JOB_ID'],phases=[])
+    save(receipt,details)
+    stage='source_lock'
+    try:
+        plan=read(ROOT/'SUBMISSION.json')
+        lock=read(checked(ROOT/'ARCHIVED_SOURCE_LOCK.json',plan['source_sha256']))
+        for name,digest in read(checked(ROOT/'ADAPTER_SOURCE_LOCK.json',plan['adapter_sha256'])).items():
+            checked(ROOT/name,digest)
+        for name,digest in lock['branch'].items():
+            checked(ROOT/name,digest)
+        for name,digest in lock['external'].items():
+            checked(name,digest)
+        for name in ('cohort.json','case_manifest.tsv'):
+            checked(ROOT/name,lock['input_files'][name])
+        if group=='initial_qc':
+            stage='map_intake'
+            if not (ROOT/'inputs'/case['pdb']/'READY.json').is_file():
+                raise ValueError('Map preflight not released')
+            stage='modelangelo'
+            if not (ROOT/'initializers'/case['pdb']/'READY.json').is_file():
+                raise ValueError('Archived ModelAngelo endpoint not released')
+        else:
+            stage='preflight'
+            prepared=read(sample/'PREPARATION.json')
+            if prepared['status']!='ready' or prepared['runtime_gold_used']:
+                raise ValueError('Historical input gate did not pass')
+            for p,d in prepared['runtime_sha256'].items():
+                checked(p,d)
+        work=ROOT/'workers'/case['pdb']
+        work.mkdir(parents=True,exist_ok=True)
+        for phase in GROUPS[group]:
+            for offset in ((0,1,2) if phase in (EXECUTE,QC) else (None,)):
+                stage=phase if offset is None else f'{phase}:stage{offset+1}'
+                record=dict(phase=stage,status='running',started_utc=now())
+                details['phases'].append(record)
+                save(receipt,details)
+                cmd,env=task_command(phase,idx,offset,lock['resources'])
+                proc=subprocess.run(cmd,env=env,cwd=work)
+                record.update(exit_code=proc.returncode,finished_utc=now())
+                if proc.returncode:
+                    record['status']='not_completed'
+                    raise subprocess.CalledProcessError(proc.returncode,cmd)
+                if phase==QC0:
+                    details['phase04']=verify_phase04(sample/'cryoforge_v1_runtime')
+                if phase==FSCQ:
+                    fscq=sample/'cryoforge_v1_runtime/runtime_qc/init/fscq'
+                    summary=fscq/'fscq_summary.json'
+                    digest,path=(fscq/'fscq_sha256.tsv').read_text().strip().split(maxsplit=1)
+                    if path!=str(summary):
+                        raise ValueError('FSC-Q receipt names an unexpected file')
+                    details['fscq_summary_sha256']=digest
+                    read(checked(summary,digest))
+                record['status']='completed'
+                save(receipt,details)
+        details.update(status='completed',finished_utc=now())
+    except Exception as e:
+        r=sample/'cryoforge_v1_runtime'
+        gate={PHASES[2]:r/'stage1_release_gate.json',
+              PHASES[4]:r/'stage1_release_gate_after_connectivity_v2.json'}.get(stage)
+        denied=gate and gate.is_file() and read(gate).get('released_to_stage2') is False
+        details.update(status='qc_hold' if denied else 'technical_hold',phase=stage,reason=str(e),finished_utc=now())
+        if denied:
+            details['gate']=read(gate)
+        save(receipt,details)
+        raise
+    save(receipt,details)
+
+
+if __name__=='__main__':
+    batch(sys.argv[1],int(sys.argv[2]))

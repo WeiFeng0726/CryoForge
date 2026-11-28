@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+from pathlib import Path
+from typing import Iterable, Mapping
+
+
+INIT_MODE = "with_sequence"
+
+
+def read_tsv(path: Path) -> list[dict[str, str]]:
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        return [
+            {str(k).strip(): "" if v is None else str(v).strip() for k, v in row.items() if k is not None}
+            for row in csv.DictReader(handle, delimiter="\t")
+        ]
+
+
+def write_tsv(path: Path, rows: Iterable[Mapping[str, object]]) -> None:
+    rows = list(rows)
+    columns: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        for column in row:
+            if column not in seen:
+                columns.append(column)
+                seen.add(column)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({column: row.get(column, "") for column in columns})
+
+
+def selected_predictions(path: Path, stage: int) -> list[dict[str, str]]:
+    rows = read_tsv(path)
+    if stage == 2:
+        return rows
+    return [row for row in rows if str(row.get("gnn_rl_selected", "")).lower() == "true"]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Prepare a leakage-safe Team41 Stage2 or Stage3 execution workspace.")
+    parser.add_argument("--stage", type=int, choices=[2, 3], required=True)
+    parser.add_argument("--sample-id", required=True)
+    parser.add_argument("--resolution", type=float, required=True)
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--regions", type=Path, required=True)
+    parser.add_argument("--predictions", type=Path, required=True)
+    parser.add_argument("--sample-metrics", type=Path)
+    parser.add_argument("--full-map", type=Path, required=True)
+    parser.add_argument("--half-map-1", type=Path, required=True)
+    parser.add_argument("--half-map-2", type=Path, required=True)
+    parser.add_argument("--fasta", type=Path, required=True)
+    parser.add_argument("--af-model", type=Path, required=True)
+    parser.add_argument("--output-root", type=Path, required=True)
+    args = parser.parse_args()
+
+    required_paths = [
+        args.model,
+        args.regions,
+        args.predictions,
+        args.full_map,
+        args.half_map_1,
+        args.half_map_2,
+        args.fasta,
+        args.af_model,
+    ]
+    if args.sample_metrics is not None:
+        required_paths.append(args.sample_metrics)
+    missing = [str(path) for path in required_paths if not path.exists()]
+    if missing:
+        raise SystemExit(f"missing_inputs:{missing}")
+
+    regions = read_tsv(args.regions)
+    region_by_id = {row["region_id"]: row for row in regions}
+    predictions = selected_predictions(args.predictions, args.stage)
+    panel: list[dict[str, object]] = []
+    skipped: list[dict[str, object]] = []
+    for pred in predictions:
+        region_id = pred.get("region_id", "")
+        region = region_by_id.get(region_id)
+        if region is None:
+            skipped.append({**pred, "prepare_status": "missing_region"})
+            continue
+        action = pred.get("selected_action", "") if args.stage == 2 else pred.get("action_name", "")
+        if not action:
+            skipped.append({**pred, "prepare_status": "missing_selected_action"})
+            continue
+        row: dict[str, object] = {**region, **pred}
+        row.update(
+            {
+                "sample_id": args.sample_id,
+                "init_mode": INIT_MODE,
+                "stage_id": str(args.stage),
+                "repair_stage_id": str(args.stage),
+                "release_stage_id": str(args.stage),
+                "action_name": action,
+                "action_legal_flag": "true",
+                "candidate_eligibility": "submit_ready",
+                "current_model_path": str(args.model.resolve()),
+                "runtime_gold_used": "false",
+                "runtime_human_model_used": "false",
+                "policy_source": f"team41_full_cryoforge_stage{args.stage}_gnnrl",
+                "prepare_status": "ready",
+            }
+        )
+        if args.stage == 3:
+            row["selected_pred_q"] = pred.get("gnn_rl_predicted_q", "")
+            row["selected_pred_gain"] = pred.get("gnn_rl_predicted_gain", "")
+            row["selected_pred_risk"] = pred.get("gnn_rl_predicted_risk", "")
+        panel.append(row)
+
+    quality = args.output_root / "standardized_quality_results"
+    sample_dir = args.output_root / "sample"
+    resolution_token = f"{args.resolution:.1f}"
+    resolution_map_dir = args.output_root / "runtime_inputs" / f"{resolution_token}-{resolution_token}"
+    resolution_map_dir.mkdir(parents=True, exist_ok=True)
+    resolution_map = resolution_map_dir / args.full_map.name
+    if resolution_map.exists() or resolution_map.is_symlink():
+        resolution_map.unlink()
+    resolution_map.symlink_to(args.full_map.resolve())
+    manifest = {
+        "sample_id": args.sample_id,
+        "init_mode": INIT_MODE,
+        "init_model_path": str(args.model.resolve()),
+        # The action runner infers resolution from the map path when no local
+        # validation XML is present. Keep a symlink under the case resolution.
+        "full_map_path": str(resolution_map.absolute()),
+        "half_map1_path": str(args.half_map_1.resolve()),
+        "half_map2_path": str(args.half_map_2.resolve()),
+        "fasta_path": str(args.fasta.resolve()),
+        "AF_model_path": str(args.af_model.resolve()),
+        "gold_model_path": "",
+        "sample_dir": str(sample_dir.resolve()),
+        "mode_result_dir": str((sample_dir / "results" / INIT_MODE).resolve()),
+        "strict_complete_sample_mode": "true",
+        "repair_test_ready_sample_mode": "true",
+        "runtime_gold_used": "false",
+        "runtime_human_model_used": "false",
+        "notes": (
+            f"CryoForge 1.0 case-study Stage{args.stage}; "
+            "deposited gold and HUMAN excluded from runtime"
+        ),
+    }
+    metric_row = dict(manifest)
+    if args.sample_metrics is not None:
+        source_metrics = read_tsv(args.sample_metrics)
+        if source_metrics:
+            metric_row = {**source_metrics[0], **manifest}
+            metric_row["resolution"] = source_metrics[0].get("resolution", str(args.resolution)) or str(args.resolution)
+            metric_row["resolution_bucket"] = source_metrics[0].get("resolution_bucket", "2.5-3.0") or "2.5-3.0"
+    write_tsv(quality / "sample_mode_manifest.tsv", [manifest])
+    write_tsv(quality / "sample_metrics.tsv", [metric_row])
+    write_tsv(quality / "region_candidates.tsv", regions)
+    write_tsv(quality / "region_action_candidates.tsv", panel)
+    write_tsv(args.output_root / f"stage{args.stage}_selected_action_panel.tsv", panel)
+    write_tsv(args.output_root / f"stage{args.stage}_prepare_skipped.tsv", skipped)
+
+    payload = {
+        "stage": args.stage,
+        "model": str(args.model.resolve()),
+        "region_count": len(regions),
+        "prediction_count": len(predictions),
+        "selected_action_count": len(panel),
+        "skipped_count": len(skipped),
+        "action_counts": {},
+        "runtime_gold_used": False,
+        "runtime_human_model_used": False,
+    }
+    for row in panel:
+        action = str(row["action_name"])
+        payload["action_counts"][action] = payload["action_counts"].get(action, 0) + 1
+    (args.output_root / f"stage{args.stage}_execution_prepare_summary.json").write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

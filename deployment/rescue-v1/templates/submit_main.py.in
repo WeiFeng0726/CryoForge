@@ -1,0 +1,91 @@
+"""Submit the historical repair path up to the pre-rescue accepted model."""
+from datetime import datetime, timezone
+from pathlib import Path
+import re
+import subprocess
+
+from prepare_historical import OLD, PY, ROOT, read, save, sha
+
+PHASES = (
+    'phase06_route_gnnrl.sbatch', 'phase07_stage1_connectivity.sbatch',
+    'phase08_stage1_postqc_redetect.sbatch', 'phase15_stage1_connectivity_rescue_v2.sbatch',
+    'phase17_v2_stage1_postqc_redetect.sbatch', 'phase18_v2_stage2_execute.sbatch',
+    'phase19_v2_stage2_postqc_redetect.sbatch', 'phase20_v2_stage3_execute.sbatch',
+)
+
+
+def main():
+    receipt = ROOT / 'MAIN_SUBMISSION.json'
+    lock = ROOT / 'MAIN_SOURCE_LOCK.json'
+    if receipt.exists() or lock.exists():
+        raise RuntimeError('Main branch already prepared or submitted')
+    review = read(ROOT / 'SUBMISSION_R2.json')
+    passed = [r for r in review['mapping_review'] if not r['hold']]
+    if not passed or any(read(next((ROOT/'samples').glob('*__PDB_' + r['pdb'].lower())) /
+                              'PREPARATION_R2.json')['status'] != 'ready' for r in passed):
+        raise ValueError('Historical runtime assets not released')
+    config = {j['phase']: j['job'] for j in review['jobs']}
+    dependency = f"{config['init_qc_r2']}:{config['fscq_r2']}"
+    sources, adapted, resources = {}, {}, {}
+    scripts = {'stage1_connectivity_core.py'}
+    for name in PHASES:
+        src = OLD / 'slurm' / name
+        before = src.read_text()
+        sources[str(src)] = sha(src)
+        if before.count('ROOT=' + str(OLD) + '\n') != 1:
+            raise ValueError('Unexpected historical root ' + name)
+        after = before.replace(str(OLD), str(ROOT))
+        if str(OLD) in after:
+            raise ValueError('Historical run would not be isolated')
+        scripts.update(re.findall(r'\$\{ROOT\}/scripts/([\w.-]+)', after))
+        resources[name] = [line.split(maxsplit=1)[1] for line in before.splitlines()
+            if line.startswith(('#SBATCH --cpus-per-task=', '#SBATCH --mem=', '#SBATCH --time='))]
+        p = ROOT / 'slurm' / name
+        with p.open('x') as f:
+            f.write(after)
+        subprocess.run(['bash', '-n', str(p)], check=True)
+        adapted[str(p)] = sha(p)
+        for path in re.findall(r'/(?:home|opt|storage)/[\w./-]+', before):
+            tool = Path(path)
+            if tool.is_file() and (tool.suffix in ('.py', '.sh') or tool.name == 'coot-mini-rsr'):
+                sources[str(tool)] = sha(tool)
+            if ('gnn_rl_runs' in path or 'stage0_safety_weighted_q_' in path) and tool.is_dir():
+                for ckpt in sorted(tool.iterdir()):
+                    if ckpt.is_file() and ckpt.suffix in ('.pt', '.pth', '.json', '.py', '.pkl'):
+                        sources[str(ckpt)] = sha(ckpt)
+    for name in sorted(scripts):
+        src = OLD / 'scripts' / name
+        dest = ROOT / 'scripts' / name
+        raw = src.read_bytes()
+        if str(OLD).encode() in raw:
+            raise ValueError('Historical path in Python script requires explicit review: ' + name)
+        sources[str(src)] = sha(src)
+        if not dest.exists():
+            with dest.open('xb') as f:
+                f.write(raw)
+        if dest.read_bytes() != raw:
+            raise ValueError('Scientific script modified: ' + name)
+        compile(raw, str(dest), 'exec')
+        adapted[str(dest)] = sha(dest)
+    save(lock, dict(original_and_external=sources, branch=adapted, case_manifest=sha(ROOT/'case_manifest.tsv')))
+    logs = ROOT / 'logs'
+    array = ','.join(str(r['index']) for r in passed)
+    plan = dict(utc=datetime.now(timezone.utc).isoformat(), coordinate_runs_from_original_init=True,
+                endpoint='pre_rescue_stage3', source_sha256=sha(lock), jobs=[])
+    save(receipt, plan)
+    for name in PHASES:
+        cmd = ['sbatch', '--parsable', '--account=@SLURM_ACCOUNT@', '--partition=cpu', '--qos=cpu96',
+               '--chdir=' + str(ROOT), '--job-name=cf_hist6_' + name.split('_')[0],
+               '--output=' + str(logs/'%x_%A_%a.out'), '--error=' + str(logs/'%x_%A_%a.err'),
+               '--array=' + array + '%1', '--dependency=aftercorr:' + dependency,
+               '--kill-on-invalid-dep=yes', *resources[name],
+               '--wrap=exec ' + PY + ' -B run_frozen_phase.py ' + name]
+        job = subprocess.check_output(cmd, text=True).strip().split(';')[0]
+        plan['jobs'].append(dict(phase=name, job=job, argv=cmd))
+        save(receipt, plan)
+        print(name, job, flush=True)
+        dependency = job
+
+
+if __name__ == '__main__':
+    main()

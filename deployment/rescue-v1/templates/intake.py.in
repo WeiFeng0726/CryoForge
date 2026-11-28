@@ -1,0 +1,128 @@
+"""Download experimental inputs without retrieving deposited coordinates."""
+import gzip
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent
+
+
+def sha(path):
+    with path.open('rb') as stream:
+        digest = hashlib.sha256()
+        for block in iter(lambda: stream.read(8 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def read(path):
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def save(path, value):
+    tmp = path.with_suffix(path.suffix + '.partial')
+    tmp.write_text(json.dumps(value, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+    tmp.replace(path)
+
+
+def fetch(url, dest):
+    if dest.is_file():
+        return dest
+    part = dest.with_suffix(dest.suffix + '.download')
+    subprocess.run(['curl', '--fail', '--location', '--silent', '--show-error',
+                    '--retry', '3', '--connect-timeout', '20', '--max-time', '1800',
+                    '--output', str(part), url], check=True)
+    part.replace(dest)
+    return dest
+
+
+def decompress(source):
+    dest = source.with_suffix('')
+    if not dest.is_file():
+        tmp = dest.with_suffix('.partial')
+        with gzip.open(source, 'rb') as stream, tmp.open('wb') as out:
+            shutil.copyfileobj(stream, out, 8 << 20)
+        tmp.replace(dest)
+    return dest
+
+
+def header(path):
+    with path.open('rb') as stream:
+        head = stream.read(1024)
+    if len(head) != 1024 or head[208:212] != b'MAP ' or head[212] != 68:
+        raise ValueError('Not a supported little-endian MRC file: ' + str(path))
+    ints = struct.unpack_from('<10i', head)
+    dims, mode, start, sampling = ints[:3], ints[3], ints[4:7], ints[7:10]
+    axes = struct.unpack_from('<3i', head, 64)
+    cell = struct.unpack_from('<6f', head, 40)
+    origin = struct.unpack_from('<3f', head, 196)
+    ext = struct.unpack_from('<i', head, 92)[0]
+    if mode != 2 or axes != (1, 2, 3) or min(dims + sampling) < 1:
+        raise ValueError('Unsupported map grid: ' + str(path))
+    if not all(math.isfinite(x) for x in (*cell, *origin)):
+        raise ValueError('Nonfinite map grid')
+    if ext < 0 or path.stat().st_size != 1024 + ext + 4 * math.prod(dims):
+        raise ValueError('Truncated or inconsistent MRC payload: ' + str(path))
+    return dict(dims=dims, start=start, sampling=sampling, axes=axes, cell=cell, origin=origin)
+
+
+def main(index):
+    if not os.getenv('SLURM_JOB_ID') or not socket.gethostname().startswith('cnode'):
+        raise RuntimeError('Intake must run on a Slurm CPU node')
+    row = read(ROOT / 'cohort.json')[index]
+    pdb, emd = row['pdb'], 'EMD-' + row['emd']
+    folder = ROOT / 'inputs' / pdb
+    folder.mkdir(parents=True, exist_ok=True)
+    metadata = f'https://data.rcsb.org/rest/v1/core/entry/{pdb}'
+    em_metadata = f'https://www.ebi.ac.uk/emdb/api/entry/{emd}'
+    info = read(fetch(metadata, folder / 'RCSB.json'))
+    em = read(fetch(em_metadata, folder / 'EMDB.json'))
+    if (info['rcsb_accession_info']['initial_release_date'][:10] != row['release']
+            or row['resolution'] not in info['rcsb_entry_info']['resolution_combined']
+            or emd not in info['rcsb_entry_container_identifiers']['emdb_ids']):
+        raise ValueError('Archive metadata changed')
+    sequences = []
+    for entity in info['rcsb_entry_container_identifiers']['polymer_entity_ids']:
+        payload = read(fetch(
+            f'https://data.rcsb.org/rest/v1/core/polymer_entity/{pdb}/{entity}',
+            folder / f'ENTITY_{entity}.json'))
+        chain = payload['entity_poly']
+        species = {item['ncbi_scientific_name'] for item in payload['rcsb_entity_source_organism']}
+        seq = ''.join(chain['pdbx_seq_one_letter_code_can'].split()).upper()
+        if species != {'Homo sapiens'} or chain['type'] != 'polypeptide(L)' or not seq.isascii() or not seq.isalpha():
+            raise ValueError('Unexpected polymer input: ' + entity)
+        if seq not in [s for _, s in sequences]:
+            sequences.append((entity, seq))
+    fasta = folder / 'constructs.fasta'
+    fasta.write_text(''.join(f'>{pdb}_entity_{n}\n{s}\n' for n, s in sequences), encoding='ascii')
+    base = f'https://ftp.ebi.ac.uk/pub/databases/emdb/structures/{emd}'
+    half_names = sorted(x['file'] for x in em['interpretation']['half_map_list']['half_map'])
+    if len(half_names) != 2 or len(set(half_names)) != 2:
+        raise ValueError('Expected exactly two experimental half maps')
+    urls = {'full': f"{base}/map/{em['map']['file']}",
+            'half1': f'{base}/other/{half_names[0]}', 'half2': f'{base}/other/{half_names[1]}'}
+    paths = {key: fetch(url, folder / Path(url).name) for key, url in urls.items()}
+    maps = {key: decompress(path) for key, path in paths.items()}
+    grids = {key: header(path) for key, path in maps.items()}
+    if any(grid != grids['full'] for grid in grids.values()):
+        raise ValueError(f'Full and half maps do not share the same grid: {grids}')
+    files = {str(path): sha(path) for path in [*paths.values(), *maps.values(), fasta]}
+    save(folder / 'READY.json', dict(row, status='ready', fasta=str(fasta), map_urls=urls,
+         maps={k: str(v) for k, v in maps.items()}, full_gzip=str(paths['full']),
+         hashes=files, grid=grids['full'], runtime_deposited_coordinates=False))
+
+
+if __name__ == '__main__':
+    try:
+        main(int(sys.argv[1]))
+    except Exception as exc:
+        pdb = read(ROOT / 'cohort.json')[int(sys.argv[1])]['pdb']
+        save(ROOT / 'inputs' / pdb / 'ERROR.json', dict(error=str(exc)))
+        raise

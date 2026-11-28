@@ -1,0 +1,98 @@
+"""Adapt historical rescue indexing and stage only verified branch outputs."""
+import csv
+import os
+import socket
+import subprocess
+import sys
+
+from prepare_historical import ROOT, PY, checked, read, save, sha, stage_link
+
+PREPARE = 'prepare'
+EXECUTE = 'phase17_unresolved_rescue_execute.sbatch'
+QC = 'phase18_unresolved_rescue_postqc.sbatch'
+COMPOSE = 'phase19_unresolved_rescue_select_compose.sbatch'
+FINAL = 'phase20_rescue_final_qc.sbatch'
+
+
+def prepare(sample, work):
+    runtime = sample / 'cryoforge_v1_runtime'
+    model = runtime / 'cryoforge_v1_final_after_connectivity_v2/CryoForge_v1_connectivity_v2_Stage2_3_postQC_model.cif'
+    if not model.is_file() or not model.stat().st_size:
+        raise ValueError('Historical Stage3 endpoint unavailable')
+    if not read(runtime / 'stage1_release_gate_after_connectivity_v2.json')['released_to_stage2']:
+        raise ValueError('Historical Stage1 release did not pass')
+    samples = work / 'samples'
+    samples.mkdir(parents=True)
+    (samples / sample.name).symlink_to(sample, target_is_directory=True)
+    outcomes = work / 'final_connectivity_v2_stage23' / sample.name
+    outcomes.mkdir(parents=True)
+    for stage, label in ((2, 'stage2_final_after_connectivity_v2'),
+                         (3, 'cryoforge_v1_final_after_connectivity_v2')):
+        name = f'stage{stage}_action_outcomes.deployable.tsv'
+        source = runtime / f'stage{stage}_deployable_after_connectivity_v2' / name
+        if source.is_file():
+            stage_link(source, outcomes / name)
+        elif read(runtime / label / 'compose/no_action_summary.json').get(f'selected_stage{stage}_actions') != 0:
+            raise ValueError(f'Missing Stage{stage} outcomes without verified no-action receipt')
+    subprocess.run([PY, str(ROOT/'scripts/summarize_stage1_connectivity_v2.py'), '--root', str(work),
+                    '--output-dir', str(work/'final_stage1_connectivity_v2')], check=True, cwd=work)
+    panels = ROOT / 'rescue_round_v1_20260810' / sample.name
+    subprocess.run([PY, str(ROOT/'scripts/prepare_unresolved_rescue_round.py'), '--project-root', str(work),
+                    '--output-root', str(panels)], check=True, cwd=work)
+    summary = read(panels/'rescue_summary.json')
+    if summary['policy']['gold_used_at_runtime']:
+        raise ValueError('Offline gold appeared in rescue policy')
+    save(work/'READY.json', dict(base_sha256=sha(model), rescue_summary=summary, runtime_gold_used=False))
+
+
+def final_inputs(case, sample):
+    runtime = sample/'cryoforge_v1_runtime'
+    final = runtime/'unresolved_rescue_v1/final/CryoForge_postQC_rescue_v1.cif'
+    if not final.is_file() or not final.with_name('compose_complete.txt').is_file():
+        raise ValueError('Refuse to download/use deposited coordinates before rescue composition')
+    pdb = case['pdb_id']
+    sys.path.insert(0, str(ROOT/'scripts'))
+    from prepare_inputs import download
+    import requests
+    path = sample/'rcsb'/f'{pdb.lower()}_deposited_gold_posthoc_only.cif'
+    url = f'https://files.rcsb.org/download/{pdb.upper()}.cif'
+    with requests.Session() as session:
+        download(session, url, path)
+    save(sample/'rcsb/POSTHOC_SOURCE.json', dict(url=url, sha256=sha(path), runtime_gold_used=False))
+
+
+def main(phase, index):
+    if not os.getenv('SLURM_JOB_ID') or not socket.gethostname().startswith('cnode'):
+        raise RuntimeError('Requires allocated cnode CPU')
+    lock = read(ROOT/'RESCUE_SOURCE_LOCK.json')
+    for name, digest in lock.items():
+        checked(name, digest)
+    with (ROOT/'case_manifest.tsv').open(newline='') as f:
+        case = list(csv.DictReader(f, delimiter='\t'))[index]
+    sample = ROOT/'samples'/case['sample_id']
+    work = ROOT/'rescue_inputs'/sample.name
+    if phase == PREPARE:
+        prepare(sample, work)
+        return
+    if phase not in (EXECUTE, QC, COMPOSE, FINAL) or not (work/'READY.json').is_file():
+        raise ValueError('Rescue phase not ready')
+    runtime = sample/'cryoforge_v1_runtime/unresolved_rescue_v1'
+    if phase == COMPOSE:
+        for s in (1, 2, 3):
+            p = runtime/f'stage{s}'
+            if not (p/'no_actions.json').is_file() and not (
+                p/'postqc'/f'stage{s}_rescue_outcomes.deployable.tsv').is_file():
+                raise ValueError(f'Stage{s} rescue did not produce scored outcomes')
+    if phase == FINAL:
+        final_inputs(case, sample)
+    env = dict(os.environ, SLURM_ARRAY_TASK_ID=str(index))
+    if phase in (EXECUTE, QC):
+        offset = int(os.environ['SLURM_ARRAY_TASK_ID'])
+        if offset not in (0, 1, 2):
+            raise ValueError('Expected a three-stage rescue array')
+        env['SLURM_ARRAY_TASK_ID'] = str(3 * index + offset)
+    subprocess.run(['bash', str(ROOT/'slurm'/phase)], env=env, check=True, cwd=work)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1], int(sys.argv[2]))

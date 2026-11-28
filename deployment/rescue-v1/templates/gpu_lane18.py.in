@@ -1,0 +1,44 @@
+"""Run the original initializer in two nonoverlapping, priority-ordered lanes."""
+import os
+import sys
+import traceback
+
+from initialize18 import run
+from prepare_historical import ROOT, checked, read, save
+
+
+def main(lane):
+    if lane not in (0,1) or not os.getenv('SLURM_JOB_ID') or not os.getenv('CUDA_VISIBLE_DEVICES'):
+        raise RuntimeError('Requires an allocated GPU lane')
+    plan=read(ROOT/'SUBMISSION.json')
+    lock=read(checked(ROOT/'ARCHIVED_SOURCE_LOCK.json',plan['source_sha256']))
+    adapters=read(checked(ROOT/'ADAPTER_SOURCE_LOCK.json',plan['adapter_sha256']))
+    for name in ('gpu_lane18.py','initialize18.py','prepare_historical.py'):
+        checked(ROOT/name,adapters[name])
+    for name,digest in lock['external'].items():
+        checked(name,digest)
+    for name in ('cohort.json','case_manifest.tsv'):
+        checked(ROOT/name,lock['input_files'][name])
+    for idx,case in enumerate(read(ROOT/'cohort.json')):
+        if idx%2!=lane:
+            continue
+        pdb=case['pdb']
+        dest=ROOT/'initializers'/pdb
+        if (dest/'READY.json').is_file():
+            continue
+        if not (ROOT/'inputs'/pdb/'READY.json').is_file():
+            dest.mkdir(parents=True,exist_ok=True)
+            save(dest/'SKIPPED.json',dict(reason='Map intake did not pass',phase='modelangelo'))
+            continue
+        try:
+            os.environ['SLURM_ARRAY_TASK_ID']=str(idx)
+            run(idx)
+        except Exception as error:
+            dest.mkdir(parents=True,exist_ok=True)
+            if not (dest/'ERROR.json').exists():
+                save(dest/'ERROR.json',dict(status='technical_hold',phase='modelangelo',reason=str(error)))
+            traceback.print_exc()
+
+
+if __name__=='__main__':
+    main(int(sys.argv[1]))

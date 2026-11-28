@@ -1,0 +1,41 @@
+"""Validate the actual archived Phase04 outputs, including the Phenix text report."""
+import re
+from pathlib import Path
+
+from prepare_historical import checked, read, sha
+
+REQUIRED=(
+    'phenix/validation_cryoem.stdout.log', 'phenix/validation_cryoem.stderr.log',
+    'qscore/qscore_residue_scores.tsv', 'qscore/qscore_summary.json',
+    'halfmap_proxy/residue_halfmap_density_proxy.tsv',
+    'halfmap_proxy/residue_halfmap_density_proxy.summary.json',
+    'residue_geometry/ramalyze.json', 'residue_geometry/rotalyze.json',
+    'residue_geometry/cbetadev.json', 'residue_geometry/clashscore.json',
+)
+
+
+def verify_phase04(runtime):
+    runtime=Path(runtime)
+    base=runtime/'runtime_qc'
+    ledger=runtime/'runtime_qc_sha256.tsv'
+    rows={}
+    for line in ledger.read_text().splitlines():
+        digest,raw=line.split(maxsplit=1)
+        path=Path(raw)
+        if path in rows or not path.resolve().is_relative_to(base.resolve()):
+            raise ValueError('Unexpected Phase04 inventory member: '+raw)
+        rows[path]=digest
+    for path,digest in rows.items():
+        checked(path,digest)
+    for role in ('init','af_prior'):
+        folder=base/role
+        for rel in REQUIRED:
+            path=folder/rel
+            if path not in rows or (not rel.endswith('.stderr.log') and not path.stat().st_size):
+                raise ValueError('Incomplete archived QC: '+str(path))
+            if rel.endswith('.json'):
+                read(path)
+        if not re.search(r'^Job complete\s*$',(folder/REQUIRED[0]).read_text(errors='replace'),re.M):
+            raise ValueError('Phenix did not finish: '+str(folder))
+    return dict(phase04_inventory_count=len(rows),ledger_sha256=sha(ledger),
+                phenix_contract='completed text report; no JSON required')

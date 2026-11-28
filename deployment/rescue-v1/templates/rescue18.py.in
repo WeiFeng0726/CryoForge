@@ -1,0 +1,87 @@
+"""Provide verified no-action inputs to the original unresolved-rescue runner."""
+import csv
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from prepare_historical import ROOT, PY, checked, read, save, sha
+from rescue_step import COMPOSE, EXECUTE, FINAL, QC, main
+
+
+def rows(path):
+    with path.open(newline='',encoding='utf-8-sig') as f:
+        return list(csv.DictReader(f,delimiter='\t'))
+
+
+def from_receipt(path, ledger):
+    digest, = [h for h,p in (line.split(maxsplit=1) for line in ledger.read_text().splitlines())
+               if p==str(path)]
+    return checked(path,digest)
+
+
+def no_action_manifest(case,sample):
+    entry=sample.name
+    panel=ROOT/'rescue_round_v1_20260810'/entry/'panels'/entry/'stage1_rescue_actions.tsv'
+    if not panel.is_file() or not (proposed:=rows(panel)):
+        return
+    r=sample/'cryoforge_v1_runtime'
+    source=r/'stage2_source_after_connectivity_v2'
+    quality=source/'standardized_quality_results'
+    if (quality/'sample_mode_manifest.tsv').is_file():
+        return
+    if not source.is_dir() or any(source.iterdir()):
+        raise ValueError('Incomplete nonempty Stage2 source, not an audited no-action state')
+    if read(r/'stage2_final_after_connectivity_v2/compose/no_action_summary.json')!=dict(
+            sample_id=entry,selected_stage2_actions=0,runtime_gold_used=False):
+        raise ValueError('Stage2 zero-action receipt does not match')
+    stage1=r/'stage1_connectivity_v2'
+    base=from_receipt(stage1/'stage1_connectivity_v2_post_qc_model.cif',
+                      stage1/'stage1_connectivity_v2_sha256.tsv')
+    ledger=r/'stage1_postqc_after_connectivity_v2_redetect_sha256.tsv'
+    pred=r/'gnnrl_after_connectivity_v2/predictions/stage2'
+    if (read(from_receipt(pred/'no_action.json',ledger))['status']!='no_legal_stage2_actions' or
+            (pred/'stage2_v3_selected_actions.tsv').exists()):
+        raise ValueError('Missing manifest is not a verified no-action case')
+    evidence=r/'runtime_evidence_after_connectivity_v2'
+    regions=from_receipt(evidence/'runtime_region_candidates.tsv',ledger)
+    metrics=from_receipt(evidence/'runtime_sample_metrics.tsv',ledger)
+    if not all(x['sample_id']==entry and x['init_mode']=='with_sequence' and
+               Path(x['current_model_path'])==base for x in proposed):
+        raise ValueError('Stage1 rescue panel has mismatched input')
+    work=ROOT/'rescue_inputs'/entry
+    empty=work/'stage2_confirmed_empty.tsv'
+    with empty.open('x',encoding='ascii') as f:
+        f.write('region_id\tselected_action\n')
+    maps=sample/'runtime_inputs'
+    emd=case['emd']
+    subprocess.run([PY,str(ROOT/'scripts/prepare_team41_full_staged_execution.py'),'--stage','2',
+        '--sample-id',entry,'--resolution',str(case['resolution']),'--model',str(base),
+        '--regions',str(regions),'--predictions',str(empty),'--sample-metrics',str(metrics),
+        '--full-map',str(maps/f'emd_{emd}.map'),'--half-map-1',str(maps/f'emd_{emd}_half_map_1.map'),
+        '--half-map-2',str(maps/f'emd_{emd}_half_map_2.map'),'--fasta',str(maps/'runtime_chain_sequences.fasta'),
+        '--af-model',str(maps/'af_composite_init_placed.pdb'),'--output-root',str(source)],cwd=work,check=True)
+    s=read(source/'stage2_execution_prepare_summary.json')
+    m,=rows(quality/'sample_mode_manifest.tsv')
+    if not (s['prediction_count']==s['selected_action_count']==0 and not s['runtime_gold_used'] and
+            m['sample_id']==entry and m['init_model_path']==str(base) and not m['gold_model_path']):
+        raise ValueError('Empty Stage2 inputs violate original no-action state')
+    save(work/'EMPTY_STAGE2_INPUTS.json',dict(actions_added=0,panel_sha256=sha(panel),qc_policy_changed=False))
+
+
+def run(phase,index,offset=None):
+    case=read(ROOT/'cohort.json')[index]
+    sample=ROOT/'samples'/f"EMD_{case['emd']}__PDB_{case['pdb'].lower()}"
+    if phase in (EXECUTE,QC):
+        if offset not in (0,1,2):
+            raise ValueError('Missing rescue stage offset')
+        os.environ['SLURM_ARRAY_TASK_ID']=str(offset)
+    elif phase not in ('prepare',COMPOSE,FINAL):
+        raise ValueError('Unknown rescue phase')
+    main(phase,index)
+    if phase=='prepare':
+        no_action_manifest(case,sample)
+
+
+if __name__=='__main__':
+    run(sys.argv[1],int(sys.argv[2]),int(sys.argv[3]) if len(sys.argv)>3 else None)

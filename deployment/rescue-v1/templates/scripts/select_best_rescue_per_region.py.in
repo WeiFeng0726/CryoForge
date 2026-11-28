@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Choose at most one promoted rescue action per region."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+from collections import Counter, defaultdict
+from pathlib import Path
+
+
+LABEL_PRIORITY = {
+    "improved": 3,
+    "validated_improved": 3,
+    "partial_improved": 2,
+    "map_only_improved": 2,
+    "unchanged": 1,
+    "not_executed": 0,
+    "worse": -1,
+}
+
+
+def read_tsv(path: Path) -> list[dict[str, str]]:
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        return [dict(row) for row in csv.DictReader(handle, delimiter="\t")]
+
+
+def number(row: dict[str, str], key: str, default: float) -> float:
+    try:
+        return float(row.get(key, ""))
+    except (TypeError, ValueError):
+        return default
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--summary", type=Path, required=True)
+    args = parser.parse_args()
+
+    groups: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
+    for row in read_tsv(args.input):
+        groups[(row.get("sample_id", ""), row.get("region_id", ""))].append(row)
+
+    selected: list[dict[str, str]] = []
+    for rows in groups.values():
+        rows.sort(
+            key=lambda row: (
+                LABEL_PRIORITY.get(row.get("outcome_label", ""), -2),
+                number(row, "realized_gain", 0.0),
+                -number(row, "realized_risk", 1.0),
+                -number(row, "rescue_action_rank", 999.0),
+            ),
+            reverse=True,
+        )
+        selected.append(rows[0])
+
+    columns: list[str] = []
+    seen: set[str] = set()
+    for row in selected:
+        for key in row:
+            if key not in seen:
+                seen.add(key)
+                columns.append(key)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with args.output.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(selected)
+
+    counts = Counter(row.get("outcome_label", "") for row in selected)
+    summary = {
+        "unique_regions": len(selected),
+        "outcome_counts": dict(counts),
+        "positive_regions": counts["improved"] + counts["validated_improved"] + counts["partial_improved"] + counts["map_only_improved"],
+        "standard_validated_regions": counts["improved"] + counts["validated_improved"],
+        "low_confidence_partial_regions": counts["partial_improved"] + counts["map_only_improved"],
+        "rollback_regions": counts["worse"],
+    }
+    args.summary.parent.mkdir(parents=True, exist_ok=True)
+    args.summary.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

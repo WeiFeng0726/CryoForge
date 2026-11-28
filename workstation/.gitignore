@@ -1,0 +1,11 @@
+/data/
+/uploads/
+/runs/
+/node_modules/
+/dist/
+/.venv/
+/native-maps/
+/case-sequences/
+__pycache__/
+*.log
+*.sqlite*

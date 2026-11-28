@@ -1,0 +1,897 @@
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import math
+import random
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Dict, Iterable, List, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, f1_score
+from torch import nn
+
+
+DEFAULT_AUDIT = Path("@PROJECT_DATA@/dataset/qscore_fscq_audit_20260524/qscore_fscq_audit.tsv")
+DEFAULT_BASE_PANEL = Path(
+    "@PROJECT_DATA@/dataset/frozen_strict_fullqc_210_stage0_20260524/"
+    "stage0_stage1_allgap_v1_20260605/stage1_allgap_base_panel.tsv"
+)
+DEFAULT_GAP_SAMPLE_RELEASE = Path(
+    "@PROJECT_DATA@/dataset/frozen_strict_fullqc_210_stage0_20260524/"
+    "stage0_stage1_allgap_v1_20260605/stage0_gap_release/stage0_stage1_gap_sample_release.tsv"
+)
+DEFAULT_GAP_EVENT_RELEASE = Path(
+    "@PROJECT_DATA@/dataset/frozen_strict_fullqc_210_stage0_20260524/"
+    "stage0_stage1_allgap_v1_20260605/stage0_gap_release/stage0_stage1_gap_event_release.tsv"
+)
+DEFAULT_GOLD_STAGE0_LABELS = Path(
+    "@PROJECT_DATA@/dataset/stage0_gnn_rl_20260606_gold_labels/"
+    "gold_derived_stage0_sample_mode_labels.tsv"
+)
+DEFAULT_OUTPUT_ROOT = Path("@PROJECT_DATA@/dataset/stage0_gnn_rl_20260606")
+
+
+ROUTE_CLASSES = [
+    "STAGE0_INPUT_OR_QC_INCOMPLETE",
+    "STAGE0_REBUILD_OR_GLOBAL_RECOVERY_REQUIRED",
+    "STAGE0_PASS_TO_STAGE1_CONNECTIVITY_OR_GAP",
+    "STAGE0_PASS_TO_STAGE2_BACKBONE_FRAGMENT_REPAIR",
+    "STAGE0_PASS_TO_STAGE3_LOCAL_DETAIL_REPAIR",
+    "STAGE0_DATA_LIMITED_NOT_ACTIONABLE",
+    "STAGE0_NO_ACTION_NEEDED_LIKELY_GOOD",
+    "STAGE0_SELECTOR_AUDIT_NEEDED",
+]
+
+RUNTIME_FEATURE_COLUMNS = [
+    "init_mode_id",
+    "resolution_bucket_id",
+    "evaluation_completed_flag",
+    "qscore_reliable_flag",
+    "fscq_reliable_flag",
+    "fscq_usable_flag",
+    "mean_q_score_norm",
+    "mean_fsc_q_norm",
+    "raw_mean_fscq_norm",
+    "pred_residue_count_log",
+    "pred_chain_count_log",
+    "partial_model_flag",
+    "connectivity_selector_available_flag",
+    "detected_gap_count_log",
+    "released_short_medium_gap_count_log",
+    "stage4_or_heavy_long_gap_count_log",
+    "not_applicable_gap_count_log",
+    "af_reference_available_flag",
+    "strict_complete_sample_mode_flag",
+    "repair_test_ready_sample_mode_flag",
+]
+
+
+def read_tsv(path: Path) -> pd.DataFrame:
+    if not path.exists():
+        return pd.DataFrame()
+    return pd.read_csv(path, sep="\t", dtype=str).fillna("")
+
+
+def write_tsv(path: Path, df: pd.DataFrame) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(path, sep="\t", index=False)
+
+
+def write_json(path: Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(json_ready(payload), indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def json_ready(value: object) -> object:
+    if isinstance(value, (np.integer,)):
+        return int(value)
+    if isinstance(value, (np.floating,)):
+        return float(value)
+    if isinstance(value, Counter):
+        return dict(value)
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(k): json_ready(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_ready(v) for v in value]
+    return value
+
+
+def safe_float(value: object, default: float = 0.0) -> float:
+    text = str(value or "").strip()
+    if not text:
+        return default
+    try:
+        val = float(text)
+    except ValueError:
+        return default
+    if math.isnan(val) or math.isinf(val):
+        return default
+    return val
+
+
+def safe_int(value: object, default: int = 0) -> int:
+    return int(round(safe_float(value, float(default))))
+
+
+def bool_text(value: object) -> bool:
+    return str(value or "").strip().lower() in {"1", "true", "yes", "y", "ok"}
+
+
+def stable_hash(text: str) -> int:
+    digest = hashlib.md5(text.encode("utf-8")).hexdigest()
+    return int(digest[:12], 16)
+
+
+def infer_resolution_bucket(row: pd.Series) -> str:
+    for key in ("resolution_bucket", "init_model_path", "full_map_path", "sample_dir"):
+        text = str(row.get(key, ""))
+        if "2.5-3.0" in text or "2p5_3p0" in text:
+            return "2.5-3.0"
+        if "3.0-3.5" in text or "3p0_3p5" in text:
+            return "3.0-3.5"
+        if "3.5-4.0" in text or "3p5_4p0" in text:
+            return "3.5-4.0"
+    return "unknown"
+
+
+def make_bucket_split(sample_ids_by_bucket: Dict[str, List[str]], seed: int) -> Dict[str, str]:
+    rng = random.Random(seed)
+    split_by_sample: Dict[str, str] = {}
+    targets = {"train": 300, "val": 30, "test": 30}
+    for bucket, sample_ids in sorted(sample_ids_by_bucket.items()):
+        ids = sorted(set(sample_ids))
+        rng.shuffle(ids)
+        cursor = 0
+        for split, count in targets.items():
+            for sample_id in ids[cursor : cursor + count]:
+                split_by_sample[sample_id] = split
+            cursor += count
+        for sample_id in ids[cursor:]:
+            split_by_sample[sample_id] = "reserve"
+    return split_by_sample
+
+
+def normalize_qscore(value: float) -> float:
+    if value > 1.5:
+        return max(0.0, min(1.0, value / 100.0))
+    return max(0.0, min(1.0, value))
+
+
+def normalize_fscq(value: float) -> float:
+    return max(-1.0, min(1.0, value))
+
+
+def path_exists_text(value: object) -> bool:
+    text = str(value or "").strip()
+    return bool(text) and text.lower() not in {"missing", "none", "null", "nan"}
+
+
+def label_from_row(row: pd.Series) -> Tuple[str, str, float]:
+    eval_done = str(row.get("evaluation_status", "")) == "completed"
+    q_ok = str(row.get("qscore_reliability_flag", "")).lower() == "ok"
+    f_ok = str(row.get("fscq_reliability_flag", "")).lower() == "ok"
+    f_usable = bool_text(row.get("fscq_usable_flag", ""))
+    q = normalize_qscore(safe_float(row.get("mean_q_score")))
+    fscq = normalize_fscq(safe_float(row.get("mean_fsc_q")))
+    pred_res = safe_float(row.get("pred_residue_count"))
+    pred_chain = safe_float(row.get("pred_chain_count"))
+    residue_cov_gold = safe_float(row.get("residue_coverage_ratio_to_gold"), 1.0)
+    atom_cov_gold = safe_float(row.get("atom_coverage_ratio_to_gold"), 1.0)
+    chain_ratio_gold = safe_float(row.get("chain_count_ratio_to_gold"), 1.0)
+    detected_gap = safe_int(row.get("detected_gap_count"))
+    released_gap = safe_int(row.get("released_short_medium_gap_count"))
+    long_gap = safe_int(row.get("stage4_or_heavy_long_gap_count"))
+    gap_release_flag = bool_text(row.get("stage1_all_gap_release_flag"))
+    selector_available = bool_text(row.get("connectivity_selector_available_flag"))
+    region_count = safe_int(row.get("region_candidate_count"))
+    strict_flag = bool_text(row.get("strict_complete_sample_mode"))
+    af_available = path_exists_text(row.get("AF_model_path")) or path_exists_text(row.get("af_model_path"))
+
+    if not eval_done:
+        return "STAGE0_INPUT_OR_QC_INCOMPLETE", "evaluation_not_completed_or_input_invalid", 1.0
+
+    if gap_release_flag or released_gap > 0:
+        conf = 0.95 if strict_flag else 0.85
+        return "STAGE0_PASS_TO_STAGE1_CONNECTIVITY_OR_GAP", "released_short_medium_gap_or_connectivity_defect", conf
+
+    if selector_available and detected_gap == 0 and region_count <= 1 and q_ok and q > 0.65 and (f_ok or not f_usable):
+        return "STAGE0_NO_ACTION_NEEDED_LIKELY_GOOD", "selector_found_no_actionable_region_and_global_qc_good", 0.85
+
+    if selector_available and long_gap > 0 and released_gap == 0:
+        return "STAGE0_DATA_LIMITED_NOT_ACTIONABLE", "only_long_or_stage4_gap_detected_by_selector", 0.80
+
+    if q_ok and f_ok and q < 0.35 and fscq < 0.05:
+        return "STAGE0_DATA_LIMITED_NOT_ACTIONABLE", "low_qscore_and_low_fscq_data_limited_signal", 0.75
+
+    if q_ok and (q < 0.45) and not f_usable:
+        return "STAGE0_SELECTOR_AUDIT_NEEDED", "low_qscore_but_fscq_unusable_selector_audit_needed", 0.65
+
+    if pred_chain > 250 or pred_res > 60000:
+        return "STAGE0_SELECTOR_AUDIT_NEEDED", "very_large_model_requires_scope_selector_audit", 0.60
+
+    gold_extreme = (
+        residue_cov_gold > 8.0
+        or atom_cov_gold > 8.0
+        or chain_ratio_gold > 8.0
+        or (residue_cov_gold > 0 and residue_cov_gold < 0.15)
+    )
+    if gold_extreme:
+        return "STAGE0_SELECTOR_AUDIT_NEEDED", "oracle_audit_scope_mismatch_not_used_as_runtime_feature", 0.55
+
+    if region_count >= 5 or detected_gap > 0:
+        return "STAGE0_PASS_TO_STAGE1_CONNECTIVITY_OR_GAP", "connectivity_or_region_selector_signal_without_released_gap", 0.70
+
+    if af_available and q_ok and q >= 0.45 and (not f_ok or fscq >= 0.02):
+        return "STAGE0_PASS_TO_STAGE2_BACKBONE_FRAGMENT_REPAIR", "map_qc_usable_with_reference_available_backbone_fragment_route", 0.60
+
+    if q_ok and q >= 0.55:
+        return "STAGE0_PASS_TO_STAGE3_LOCAL_DETAIL_REPAIR", "global_qc_usable_without_upstream_gap_detail_route", 0.60
+
+    return "STAGE0_SELECTOR_AUDIT_NEEDED", "insufficient_stage0_evidence_selector_audit_needed", 0.55
+
+
+def qc_only_baseline(row: pd.Series) -> str:
+    eval_done = str(row.get("evaluation_status", "")) == "completed"
+    q_ok = str(row.get("qscore_reliability_flag", "")).lower() == "ok"
+    f_ok = str(row.get("fscq_reliability_flag", "")).lower() == "ok"
+    f_usable = bool_text(row.get("fscq_usable_flag", ""))
+    q = normalize_qscore(safe_float(row.get("mean_q_score")))
+    fscq = normalize_fscq(safe_float(row.get("mean_fsc_q")))
+    pred_res = safe_float(row.get("pred_residue_count"))
+    pred_chain = safe_float(row.get("pred_chain_count"))
+
+    if not eval_done:
+        return "STAGE0_INPUT_OR_QC_INCOMPLETE"
+    if pred_chain > 250 or pred_res > 60000:
+        return "STAGE0_SELECTOR_AUDIT_NEEDED"
+    if q_ok and f_ok and q < 0.35 and fscq < 0.05:
+        return "STAGE0_DATA_LIMITED_NOT_ACTIONABLE"
+    if q_ok and q < 0.45 and not f_usable:
+        return "STAGE0_SELECTOR_AUDIT_NEEDED"
+    if q_ok and q > 0.70 and (f_ok or not f_usable):
+        return "STAGE0_NO_ACTION_NEEDED_LIKELY_GOOD"
+    if q_ok and q > 0.55:
+        return "STAGE0_PASS_TO_STAGE3_LOCAL_DETAIL_REPAIR"
+    return "STAGE0_SELECTOR_AUDIT_NEEDED"
+
+
+class Stage0Dataset(torch.utils.data.Dataset):
+    def __init__(self, x: np.ndarray, y: np.ndarray, reward: np.ndarray, weight: np.ndarray) -> None:
+        self.x = torch.tensor(x, dtype=torch.float32)
+        self.y = torch.tensor(y, dtype=torch.long)
+        self.reward = torch.tensor(reward, dtype=torch.float32)
+        self.weight = torch.tensor(weight, dtype=torch.float32)
+
+    def __len__(self) -> int:
+        return int(self.x.shape[0])
+
+    def __getitem__(self, idx: int):
+        return self.x[idx], self.y[idx], self.reward[idx], self.weight[idx]
+
+
+class Stage0RouteQNet(nn.Module):
+    def __init__(self, in_dim: int, class_count: int, hidden: int = 96, dropout: float = 0.20) -> None:
+        super().__init__()
+        self.body = nn.Sequential(
+            nn.Linear(in_dim, hidden),
+            nn.LayerNorm(hidden),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden, hidden),
+            nn.LayerNorm(hidden),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+        )
+        self.route_head = nn.Linear(hidden, class_count)
+        self.q_head = nn.Linear(hidden, class_count)
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        h = self.body(x)
+        return self.route_head(h), self.q_head(h)
+
+
+def reward_vector(label_id: int, confidence: float) -> np.ndarray:
+    rewards = np.full(len(ROUTE_CLASSES), -0.60, dtype=np.float32)
+    rewards[label_id] = 1.0 * confidence
+    cls = ROUTE_CLASSES[label_id]
+
+    def set_reward(route: str, value: float) -> None:
+        if route in ROUTE_CLASSES:
+            rewards[ROUTE_CLASSES.index(route)] = value
+
+    if cls == "STAGE0_INPUT_OR_QC_INCOMPLETE":
+        set_reward("STAGE0_SELECTOR_AUDIT_NEEDED", 0.05)
+        for route in [
+            "STAGE0_PASS_TO_STAGE1_CONNECTIVITY_OR_GAP",
+            "STAGE0_PASS_TO_STAGE2_BACKBONE_FRAGMENT_REPAIR",
+            "STAGE0_PASS_TO_STAGE3_LOCAL_DETAIL_REPAIR",
+        ]:
+            set_reward(route, -1.0)
+    elif cls == "STAGE0_PASS_TO_STAGE1_CONNECTIVITY_OR_GAP":
+        set_reward("STAGE0_PASS_TO_STAGE2_BACKBONE_FRAGMENT_REPAIR", 0.20)
+        set_reward("STAGE0_SELECTOR_AUDIT_NEEDED", 0.05)
+        set_reward("STAGE0_NO_ACTION_NEEDED_LIKELY_GOOD", -1.0)
+        set_reward("STAGE0_INPUT_OR_QC_INCOMPLETE", -0.80)
+    elif cls == "STAGE0_PASS_TO_STAGE2_BACKBONE_FRAGMENT_REPAIR":
+        set_reward("STAGE0_PASS_TO_STAGE1_CONNECTIVITY_OR_GAP", 0.10)
+        set_reward("STAGE0_PASS_TO_STAGE3_LOCAL_DETAIL_REPAIR", 0.15)
+        set_reward("STAGE0_NO_ACTION_NEEDED_LIKELY_GOOD", -0.80)
+    elif cls == "STAGE0_PASS_TO_STAGE3_LOCAL_DETAIL_REPAIR":
+        set_reward("STAGE0_PASS_TO_STAGE2_BACKBONE_FRAGMENT_REPAIR", 0.10)
+        set_reward("STAGE0_NO_ACTION_NEEDED_LIKELY_GOOD", -0.25)
+        set_reward("STAGE0_PASS_TO_STAGE1_CONNECTIVITY_OR_GAP", -0.35)
+    elif cls == "STAGE0_DATA_LIMITED_NOT_ACTIONABLE":
+        set_reward("STAGE0_SELECTOR_AUDIT_NEEDED", 0.20)
+        set_reward("STAGE0_NO_ACTION_NEEDED_LIKELY_GOOD", -0.50)
+        for route in [
+            "STAGE0_PASS_TO_STAGE1_CONNECTIVITY_OR_GAP",
+            "STAGE0_PASS_TO_STAGE2_BACKBONE_FRAGMENT_REPAIR",
+            "STAGE0_PASS_TO_STAGE3_LOCAL_DETAIL_REPAIR",
+        ]:
+            set_reward(route, -0.95)
+    elif cls == "STAGE0_NO_ACTION_NEEDED_LIKELY_GOOD":
+        set_reward("STAGE0_SELECTOR_AUDIT_NEEDED", 0.10)
+        for route in [
+            "STAGE0_PASS_TO_STAGE1_CONNECTIVITY_OR_GAP",
+            "STAGE0_PASS_TO_STAGE2_BACKBONE_FRAGMENT_REPAIR",
+            "STAGE0_PASS_TO_STAGE3_LOCAL_DETAIL_REPAIR",
+        ]:
+            set_reward(route, -0.65)
+    elif cls == "STAGE0_SELECTOR_AUDIT_NEEDED":
+        set_reward("STAGE0_DATA_LIMITED_NOT_ACTIONABLE", 0.15)
+        set_reward("STAGE0_PASS_TO_STAGE1_CONNECTIVITY_OR_GAP", 0.05)
+        set_reward("STAGE0_INPUT_OR_QC_INCOMPLETE", -0.50)
+        set_reward("STAGE0_NO_ACTION_NEEDED_LIKELY_GOOD", -0.35)
+    return rewards
+
+
+def macro_metrics(y_true: Sequence[int], y_pred: Sequence[int]) -> Dict[str, object]:
+    labels = list(range(len(ROUTE_CLASSES)))
+    return {
+        "accuracy": float(accuracy_score(y_true, y_pred)),
+        "macro_f1": float(f1_score(y_true, y_pred, labels=labels, average="macro", zero_division=0)),
+        "weighted_f1": float(f1_score(y_true, y_pred, labels=labels, average="weighted", zero_division=0)),
+        "classification_report": classification_report(
+            y_true,
+            y_pred,
+            labels=labels,
+            target_names=ROUTE_CLASSES,
+            zero_division=0,
+            output_dict=True,
+        ),
+        "confusion_matrix": confusion_matrix(y_true, y_pred, labels=labels).tolist(),
+    }
+
+
+def train_model(train_df: pd.DataFrame, val_df: pd.DataFrame, output_root: Path, args: argparse.Namespace) -> Dict[str, object]:
+    x_train = train_df[RUNTIME_FEATURE_COLUMNS].astype(float).to_numpy(dtype=np.float32)
+    x_val = val_df[RUNTIME_FEATURE_COLUMNS].astype(float).to_numpy(dtype=np.float32)
+    mean = x_train.mean(axis=0)
+    std = x_train.std(axis=0)
+    std[std < 1e-6] = 1.0
+    x_train = (x_train - mean) / std
+    x_val = (x_val - mean) / std
+
+    y_train = train_df["route_label_id"].astype(int).to_numpy()
+    y_val = val_df["route_label_id"].astype(int).to_numpy()
+    r_train = np.stack(train_df["route_reward_vector"].map(lambda s: np.array(json.loads(s), dtype=np.float32)).to_list())
+    r_val = np.stack(val_df["route_reward_vector"].map(lambda s: np.array(json.loads(s), dtype=np.float32)).to_list())
+    w_train = train_df["label_confidence"].astype(float).to_numpy(dtype=np.float32)
+    w_val = val_df["label_confidence"].astype(float).to_numpy(dtype=np.float32)
+
+    train_loader = torch.utils.data.DataLoader(
+        Stage0Dataset(x_train, y_train, r_train, w_train),
+        batch_size=args.batch_size,
+        shuffle=True,
+    )
+    val_loader = torch.utils.data.DataLoader(
+        Stage0Dataset(x_val, y_val, r_val, w_val),
+        batch_size=args.batch_size,
+        shuffle=False,
+    )
+
+    device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu_only else "cpu")
+    model = Stage0RouteQNet(in_dim=len(RUNTIME_FEATURE_COLUMNS), class_count=len(ROUTE_CLASSES), hidden=args.hidden_dim).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    best = {"macro_f1": -1.0, "epoch": 0}
+    history: List[Dict[str, object]] = []
+    best_state = None
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        loss_sum = 0.0
+        count = 0
+        for x, y, reward, weight in train_loader:
+            x = x.to(device)
+            y = y.to(device)
+            reward = reward.to(device)
+            weight = weight.to(device)
+            route_logits, q_values = model(x)
+            ce = F.cross_entropy(route_logits, y, reduction="none")
+            q_ce = F.cross_entropy(q_values, y, reduction="none")
+            q_loss = F.mse_loss(q_values, reward, reduction="none").mean(dim=1)
+            correct_q = q_values.gather(1, y.view(-1, 1))
+            wrong_mask = torch.ones_like(q_values, dtype=torch.bool)
+            wrong_mask.scatter_(1, y.view(-1, 1), False)
+            dangerous_wrong_mask = wrong_mask & (reward < 0.0)
+            margin_terms = F.relu(q_values - correct_q + args.q_margin)
+            margin_loss = (margin_terms * dangerous_wrong_mask.float()).sum(dim=1) / dangerous_wrong_mask.float().sum(dim=1).clamp_min(1.0)
+            safety_weight = torch.ones_like(weight)
+            safety_weight = torch.where(
+                y == ROUTE_CLASSES.index("STAGE0_NO_ACTION_NEEDED_LIKELY_GOOD"),
+                safety_weight * args.good_label_weight,
+                safety_weight,
+            )
+            safety_weight = torch.where(
+                y == ROUTE_CLASSES.index("STAGE0_DATA_LIMITED_NOT_ACTIONABLE"),
+                safety_weight * args.data_limited_label_weight,
+                safety_weight,
+            )
+            safety_weight = torch.where(
+                y == ROUTE_CLASSES.index("STAGE0_PASS_TO_STAGE1_CONNECTIVITY_OR_GAP"),
+                safety_weight * args.stage1_label_weight,
+                safety_weight,
+            )
+            effective_weight = weight * safety_weight
+            loss = (
+                (
+                    ce
+                    + args.q_loss_weight * q_loss
+                    + args.q_ce_weight * q_ce
+                    + args.q_margin_weight * margin_loss
+                )
+                * effective_weight
+            ).mean()
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            optimizer.step()
+            loss_sum += float(loss.item()) * x.shape[0]
+            count += x.shape[0]
+
+        val_metrics = evaluate_model(model, val_loader, device)
+        row = {
+            "epoch": epoch,
+            "train_loss": loss_sum / max(count, 1),
+            **{f"val_{k}": v for k, v in val_metrics.items() if isinstance(v, (int, float))},
+        }
+        history.append(row)
+        if val_metrics["macro_f1"] > best["macro_f1"]:
+            best = {"macro_f1": val_metrics["macro_f1"], "epoch": epoch, "accuracy": val_metrics["accuracy"]}
+            best_state = {
+                "model": model.state_dict(),
+                "feature_mean": mean.tolist(),
+                "feature_std": std.tolist(),
+                "feature_columns": RUNTIME_FEATURE_COLUMNS,
+                "route_classes": ROUTE_CLASSES,
+            }
+
+    if best_state is None:
+        best_state = {
+            "model": model.state_dict(),
+            "feature_mean": mean.tolist(),
+            "feature_std": std.tolist(),
+            "feature_columns": RUNTIME_FEATURE_COLUMNS,
+            "route_classes": ROUTE_CLASSES,
+        }
+    model_path = output_root / "stage0_route_q_policy.pt"
+    torch.save(best_state, model_path)
+    pd.DataFrame(history).to_csv(output_root / "training_history.tsv", sep="\t", index=False)
+    return {"model_path": str(model_path), "best": best, "history_tail": history[-5:]}
+
+
+def evaluate_model(model: Stage0RouteQNet, loader, device: torch.device) -> Dict[str, float]:
+    model.eval()
+    y_true: List[int] = []
+    y_pred: List[int] = []
+    q_mse_sum = 0.0
+    count = 0
+    with torch.no_grad():
+        for x, y, reward, weight in loader:
+            x = x.to(device)
+            y = y.to(device)
+            reward = reward.to(device)
+            route_logits, q_values = model(x)
+            pred = route_logits.argmax(dim=1)
+            y_true.extend(y.cpu().tolist())
+            y_pred.extend(pred.cpu().tolist())
+            q_mse_sum += float(F.mse_loss(q_values, reward, reduction="sum").item())
+            count += int(np.prod(reward.shape))
+    return {
+        "accuracy": float(accuracy_score(y_true, y_pred)) if y_true else 0.0,
+        "macro_f1": float(f1_score(y_true, y_pred, average="macro", zero_division=0)) if y_true else 0.0,
+        "q_mse": q_mse_sum / max(count, 1),
+    }
+
+
+def add_predictions(df: pd.DataFrame, model_path: Path) -> pd.DataFrame:
+    checkpoint = torch.load(model_path, map_location="cpu")
+    model = Stage0RouteQNet(
+        in_dim=len(checkpoint["feature_columns"]),
+        class_count=len(checkpoint["route_classes"]),
+        hidden=96,
+    )
+    model.load_state_dict(checkpoint["model"])
+    model.eval()
+    x = df[checkpoint["feature_columns"]].astype(float).to_numpy(dtype=np.float32)
+    mean = np.array(checkpoint["feature_mean"], dtype=np.float32)
+    std = np.array(checkpoint["feature_std"], dtype=np.float32)
+    x = (x - mean) / std
+    with torch.no_grad():
+        logits, q_values = model(torch.tensor(x, dtype=torch.float32))
+        probs = torch.softmax(logits, dim=1).numpy()
+        pred_ids = probs.argmax(axis=1)
+        q = q_values.numpy()
+        q_ids = q.argmax(axis=1)
+    out = df.copy()
+    out["gnn_route_label"] = [ROUTE_CLASSES[i] for i in pred_ids]
+    out["gnn_route_confidence"] = probs.max(axis=1)
+    out["rl_q_route_label"] = [ROUTE_CLASSES[i] for i in q_ids]
+    out["rl_q_route_value"] = q.max(axis=1)
+    for idx, cls in enumerate(ROUTE_CLASSES):
+        out[f"prob__{cls}"] = probs[:, idx]
+        out[f"q__{cls}"] = q[:, idx]
+    return out
+
+
+def build_tables(args: argparse.Namespace) -> Tuple[pd.DataFrame, Dict[str, object]]:
+    audit = read_tsv(args.audit_tsv)
+    if audit.empty:
+        raise SystemExit(f"Missing or empty audit TSV: {args.audit_tsv}")
+    base_panel = read_tsv(args.base_panel_tsv)
+    gap_sample = read_tsv(args.gap_sample_release_tsv)
+    gap_event = read_tsv(args.gap_event_release_tsv)
+    gold_labels = read_tsv(args.gold_stage0_labels_tsv)
+
+    audit = audit.copy()
+    audit["resolution_bucket"] = audit.apply(infer_resolution_bucket, axis=1)
+    audit["sample_mode_key"] = audit["sample_id"].astype(str) + "||" + audit["init_mode"].astype(str)
+
+    if not base_panel.empty:
+        base_panel["sample_mode_key"] = base_panel["sample_id"].astype(str) + "||" + base_panel["init_mode"].astype(str)
+        keep_cols = [
+            "sample_mode_key",
+            "resolution",
+            "resolution_bucket",
+            "strict_complete_sample_mode",
+            "repair_test_ready_sample_mode",
+            "region_candidate_count",
+            "quality_summary_score",
+            "coverage_adjusted_quality_summary_score",
+            "AF_model_path",
+            "af_model_path",
+            "prior_model_path",
+            "path_ready",
+        ]
+        keep_cols = [c for c in keep_cols if c in base_panel.columns]
+        audit = audit.merge(base_panel[keep_cols].drop_duplicates("sample_mode_key"), on="sample_mode_key", how="left", suffixes=("", "_base"))
+        if "resolution_bucket_base" in audit.columns:
+            base_bucket = audit["resolution_bucket_base"]
+            base_bucket_valid = base_bucket.notna() & base_bucket.astype(str).str.strip().ne("")
+            audit["resolution_bucket"] = base_bucket.where(base_bucket_valid, audit["resolution_bucket"])
+
+    if not gap_sample.empty:
+        gap_sample = gap_sample.copy()
+        gap_sample["sample_mode_key"] = gap_sample["sample_id"].astype(str) + "||" + gap_sample["init_mode"].astype(str)
+        gap_cols = [
+            "sample_mode_key",
+            "stage1_all_gap_release_flag",
+            "recommended_stage1_action",
+            "detected_gap_count",
+            "released_short_medium_gap_count",
+            "stage4_or_heavy_long_gap_count",
+            "not_applicable_gap_count",
+            "release_reason",
+        ]
+        audit = audit.merge(gap_sample[gap_cols].drop_duplicates("sample_mode_key"), on="sample_mode_key", how="left")
+
+    if not gap_event.empty:
+        event_counts = gap_event.groupby(["sample_id", "init_mode"]).agg(
+            gap_event_count=("gap_index", "count"),
+            mean_missing_residue_count=("missing_residue_count", lambda s: np.mean([safe_float(x) for x in s])),
+            max_missing_residue_count=("missing_residue_count", lambda s: np.max([safe_float(x) for x in s])),
+        )
+        event_counts = event_counts.reset_index()
+        event_counts["sample_mode_key"] = event_counts["sample_id"].astype(str) + "||" + event_counts["init_mode"].astype(str)
+        audit = audit.merge(event_counts.drop(columns=["sample_id", "init_mode"]), on="sample_mode_key", how="left")
+
+    for col in [
+        "stage1_all_gap_release_flag",
+        "detected_gap_count",
+        "released_short_medium_gap_count",
+        "stage4_or_heavy_long_gap_count",
+        "not_applicable_gap_count",
+        "gap_event_count",
+        "mean_missing_residue_count",
+        "max_missing_residue_count",
+        "region_candidate_count",
+        "strict_complete_sample_mode",
+        "repair_test_ready_sample_mode",
+        "AF_model_path",
+        "af_model_path",
+        "prior_model_path",
+    ]:
+        if col not in audit.columns:
+            audit[col] = ""
+
+    audit["connectivity_selector_available_flag"] = audit["stage1_all_gap_release_flag"].astype(str).ne("") | audit["detected_gap_count"].astype(str).ne("")
+
+    sample_bucket: Dict[str, str] = {}
+    for sample_id, group in audit.groupby("sample_id"):
+        buckets = [b for b in group["resolution_bucket"].tolist() if b in {"2.5-3.0", "3.0-3.5", "3.5-4.0"}]
+        sample_bucket[str(sample_id)] = buckets[0] if buckets else "unknown"
+    mode_counts = audit.groupby("sample_id")["init_mode"].nunique()
+    both_mode_samples = [
+        sid
+        for sid, count in mode_counts.items()
+        if count >= 2 and sample_bucket.get(str(sid), "unknown") in {"2.5-3.0", "3.0-3.5", "3.5-4.0"}
+    ]
+    sample_ids_by_bucket: Dict[str, List[str]] = defaultdict(list)
+    for sid in both_mode_samples:
+        sample_ids_by_bucket[sample_bucket[str(sid)]].append(str(sid))
+    split_by_sample = make_bucket_split(sample_ids_by_bucket, args.seed)
+    audit["split"] = audit["sample_id"].map(split_by_sample).fillna("audit_extra")
+
+    route_rows: List[Dict[str, object]] = []
+    init_mode_vocab = {"with_sequence": 0, "without_sequence": 1}
+    bucket_vocab = {"2.5-3.0": 0, "3.0-3.5": 1, "3.5-4.0": 2, "unknown": 3}
+    for _, row in audit.iterrows():
+        label, reason, confidence = label_from_row(row)
+        baseline = qc_only_baseline(row)
+        label_id = ROUTE_CLASSES.index(label)
+        q = normalize_qscore(safe_float(row.get("mean_q_score")))
+        f = normalize_fscq(safe_float(row.get("mean_fsc_q")))
+        raw_f = normalize_fscq(safe_float(row.get("raw_mean_fscq")))
+        pred_res = safe_float(row.get("pred_residue_count"))
+        pred_chain = safe_float(row.get("pred_chain_count"))
+        detected_gap = safe_float(row.get("detected_gap_count"))
+        released_gap = safe_float(row.get("released_short_medium_gap_count"))
+        long_gap = safe_float(row.get("stage4_or_heavy_long_gap_count"))
+        not_app = safe_float(row.get("not_applicable_gap_count"))
+        af_available = path_exists_text(row.get("AF_model_path")) or path_exists_text(row.get("af_model_path")) or path_exists_text(row.get("prior_model_path"))
+        route_rows.append(
+            {
+                "sample_id": row.get("sample_id", ""),
+                "init_mode": row.get("init_mode", ""),
+                "sample_mode_key": row.get("sample_mode_key", ""),
+                "resolution_bucket": row.get("resolution_bucket", "unknown"),
+                "split": row.get("split", ""),
+                "stage0_rule_route_label": label,
+                "stage0_rule_route_reason": reason,
+                "label_confidence": confidence,
+                "route_label_id": label_id,
+                "qc_only_baseline_route_label": baseline,
+                "route_reward_vector": json.dumps(reward_vector(label_id, confidence).round(4).tolist()),
+                "init_mode_id": init_mode_vocab.get(str(row.get("init_mode", "")), 2),
+                "resolution_bucket_id": bucket_vocab.get(str(row.get("resolution_bucket", "unknown")), 3),
+                "evaluation_completed_flag": 1.0 if str(row.get("evaluation_status", "")) == "completed" else 0.0,
+                "qscore_reliable_flag": 1.0 if str(row.get("qscore_reliability_flag", "")).lower() == "ok" else 0.0,
+                "fscq_reliable_flag": 1.0 if str(row.get("fscq_reliability_flag", "")).lower() == "ok" else 0.0,
+                "fscq_usable_flag": 1.0 if bool_text(row.get("fscq_usable_flag", "")) else 0.0,
+                "mean_q_score_norm": q,
+                "mean_fsc_q_norm": f,
+                "raw_mean_fscq_norm": raw_f,
+                "pred_residue_count_log": math.log1p(max(pred_res, 0.0)),
+                "pred_chain_count_log": math.log1p(max(pred_chain, 0.0)),
+                "partial_model_flag": 1.0 if bool_text(row.get("is_partial_model", "")) else 0.0,
+                "connectivity_selector_available_flag": 1.0 if bool_text(row.get("connectivity_selector_available_flag", "")) else 0.0,
+                "detected_gap_count_log": math.log1p(max(detected_gap, 0.0)),
+                "released_short_medium_gap_count_log": math.log1p(max(released_gap, 0.0)),
+                "stage4_or_heavy_long_gap_count_log": math.log1p(max(long_gap, 0.0)),
+                "not_applicable_gap_count_log": math.log1p(max(not_app, 0.0)),
+                "af_reference_available_flag": 1.0 if af_available else 0.0,
+                "strict_complete_sample_mode_flag": 1.0 if bool_text(row.get("strict_complete_sample_mode", "")) else 0.0,
+                "repair_test_ready_sample_mode_flag": 1.0 if bool_text(row.get("repair_test_ready_sample_mode", "")) else 0.0,
+                "init_model_path": row.get("init_model_path", ""),
+                "full_map_path": row.get("full_map_path", ""),
+                "half_map1_path": row.get("half_map1_path", ""),
+                "half_map2_path": row.get("half_map2_path", ""),
+                "AF_model_path": row.get("AF_model_path", "") or row.get("af_model_path", "") or row.get("prior_model_path", ""),
+            }
+        )
+
+    route_df = pd.DataFrame(route_rows)
+
+    if not gold_labels.empty:
+        keep_cols = [
+            "sample_mode_key",
+            "gold_label_status",
+            "gold_stage0_route_label",
+            "gold_primary_error_class",
+            "gold_stage0_label_reason",
+            "gold_stage0_label_confidence",
+            "init_ca_count",
+            "gold_ca_count",
+            "init_ca_chain_count",
+            "gold_ca_chain_count",
+            "init_missing_seq_gap_count",
+            "gold_missing_seq_gap_count",
+            "init_long_ca_link_count",
+            "gold_missing_ca_fraction",
+            "init_far_ca_fraction",
+            "missing_segment_count",
+            "extra_segment_count",
+            "max_missing_segment_len",
+            "max_extra_segment_len",
+        ]
+        keep_cols = [c for c in keep_cols if c in gold_labels.columns]
+        route_df = route_df.merge(gold_labels[keep_cols].drop_duplicates("sample_mode_key"), on="sample_mode_key", how="left")
+
+    for col in ["gold_label_status", "gold_stage0_route_label", "gold_primary_error_class", "gold_stage0_label_reason"]:
+        if col not in route_df.columns:
+            route_df[col] = ""
+        route_df[col] = route_df[col].fillna("")
+    if "gold_stage0_label_confidence" not in route_df.columns:
+        route_df["gold_stage0_label_confidence"] = ""
+    route_df["gold_stage0_label_confidence"] = route_df["gold_stage0_label_confidence"].fillna("")
+
+    training_labels: List[str] = []
+    training_reasons: List[str] = []
+    training_sources: List[str] = []
+    training_confidences: List[float] = []
+    label_ids: List[int] = []
+    reward_vectors: List[str] = []
+    for _, row in route_df.iterrows():
+        rule_label = str(row.get("stage0_rule_route_label", ""))
+        rule_reason = str(row.get("stage0_rule_route_reason", ""))
+        rule_conf = safe_float(row.get("label_confidence"), 0.55)
+        gold_label = str(row.get("gold_stage0_route_label", ""))
+        gold_status = str(row.get("gold_label_status", ""))
+        gold_reason = str(row.get("gold_stage0_label_reason", ""))
+        gold_conf = safe_float(row.get("gold_stage0_label_confidence"), 0.0)
+        use_gold = (
+            gold_label in ROUTE_CLASSES
+            and gold_status in {"ok", "comparison_limited", "skipped_qc_incomplete"}
+            and gold_conf >= 0.65
+        )
+        if gold_status == "sample_level_gold_audit_only" and gold_conf >= 0.65:
+            if gold_label in {
+                "STAGE0_INPUT_OR_QC_INCOMPLETE",
+                "STAGE0_NO_ACTION_NEEDED_LIKELY_GOOD",
+                "STAGE0_DATA_LIMITED_NOT_ACTIONABLE",
+            }:
+                use_gold = True
+            elif gold_label == "STAGE0_SELECTOR_AUDIT_NEEDED" and rule_label != "STAGE0_PASS_TO_STAGE1_CONNECTIVITY_OR_GAP":
+                use_gold = True
+        if use_gold:
+            label = gold_label
+            reason = f"gold_derived::{gold_reason}"
+            source = "gold_derived"
+            confidence = max(gold_conf, rule_conf if gold_label == rule_label else 0.0)
+        else:
+            label = rule_label
+            reason = rule_reason
+            source = "rule_qc_selector"
+            confidence = rule_conf
+        label_id = ROUTE_CLASSES.index(label)
+        training_labels.append(label)
+        training_reasons.append(reason)
+        training_sources.append(source)
+        training_confidences.append(confidence)
+        label_ids.append(label_id)
+        reward_vectors.append(json.dumps(reward_vector(label_id, confidence).round(4).tolist()))
+
+    route_df["stage0_training_route_label"] = training_labels
+    route_df["stage0_training_label_reason"] = training_reasons
+    route_df["stage0_training_label_source"] = training_sources
+    route_df["label_confidence"] = training_confidences
+    route_df["route_label_id"] = label_ids
+    route_df["route_reward_vector"] = reward_vectors
+    summary = {
+        "input_rows": int(len(audit)),
+        "both_mode_samples": int(len(both_mode_samples)),
+        "split_sample_counts": Counter(split_by_sample.values()),
+        "split_sample_counts_by_bucket": {
+            bucket: Counter(split_by_sample.get(sid) for sid in ids)
+            for bucket, ids in sample_ids_by_bucket.items()
+        },
+        "rule_route_label_counts": Counter(route_df["stage0_rule_route_label"]),
+        "gold_route_label_counts": Counter(route_df["gold_stage0_route_label"]),
+        "training_route_label_counts": Counter(route_df["stage0_training_route_label"]),
+        "training_label_source_counts": Counter(route_df["stage0_training_label_source"]),
+        "route_label_counts_by_split": {
+            split: Counter(group["stage0_training_route_label"])
+            for split, group in route_df.groupby("split")
+        },
+        "qc_only_baseline_counts": Counter(route_df["qc_only_baseline_route_label"]),
+    }
+    return route_df, summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Build and train Stage0 route GNN/RL-style policy.")
+    parser.add_argument("--audit-tsv", type=Path, default=DEFAULT_AUDIT)
+    parser.add_argument("--base-panel-tsv", type=Path, default=DEFAULT_BASE_PANEL)
+    parser.add_argument("--gap-sample-release-tsv", type=Path, default=DEFAULT_GAP_SAMPLE_RELEASE)
+    parser.add_argument("--gap-event-release-tsv", type=Path, default=DEFAULT_GAP_EVENT_RELEASE)
+    parser.add_argument("--gold-stage0-labels-tsv", type=Path, default=DEFAULT_GOLD_STAGE0_LABELS)
+    parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
+    parser.add_argument("--seed", type=int, default=20260606)
+    parser.add_argument("--epochs", type=int, default=120)
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--hidden-dim", type=int, default=96)
+    parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--q-loss-weight", type=float, default=0.35)
+    parser.add_argument("--q-ce-weight", type=float, default=0.60)
+    parser.add_argument("--q-margin-weight", type=float, default=0.35)
+    parser.add_argument("--q-margin", type=float, default=0.25)
+    parser.add_argument("--good-label-weight", type=float, default=1.0)
+    parser.add_argument("--data-limited-label-weight", type=float, default=1.0)
+    parser.add_argument("--stage1-label-weight", type=float, default=1.0)
+    parser.add_argument("--cpu-only", action="store_true")
+    args = parser.parse_args()
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+
+    args.output_root.mkdir(parents=True, exist_ok=True)
+    route_df, build_summary = build_tables(args)
+    write_tsv(args.output_root / "stage0_route_training_table.tsv", route_df)
+    write_json(args.output_root / "stage0_label_build_summary.json", build_summary)
+
+    train_df = route_df[route_df["split"] == "train"].copy()
+    val_df = route_df[route_df["split"] == "val"].copy()
+    test_df = route_df[route_df["split"] == "test"].copy()
+    if train_df.empty or val_df.empty or test_df.empty:
+        raise SystemExit("Train/val/test split is empty; cannot train Stage0 model.")
+
+    train_summary = train_model(train_df, val_df, args.output_root, args)
+    predicted = add_predictions(route_df, Path(train_summary["model_path"]))
+    write_tsv(args.output_root / "stage0_route_predictions.tsv", predicted)
+
+    performance: Dict[str, object] = {
+        "train_summary": train_summary,
+        "build_summary": build_summary,
+        "splits": {},
+        "notes": [
+            "Gold-derived coverage fields are used only for offline label confidence/audit, not as runtime feature columns.",
+            "The RL head is a contextual route Q-policy for Stage0 triage, not a repair-action controller.",
+            "Stage1/2/3 action rewards should be trained separately from executed repair outcomes.",
+        ],
+        "runtime_feature_columns": RUNTIME_FEATURE_COLUMNS,
+        "route_classes": ROUTE_CLASSES,
+    }
+
+    for split in ["train", "val", "test", "reserve", "audit_extra"]:
+        part = predicted[predicted["split"] == split].copy()
+        if part.empty:
+            continue
+        y_true = part["route_label_id"].astype(int).tolist()
+        y_gnn = [ROUTE_CLASSES.index(v) for v in part["gnn_route_label"].tolist()]
+        y_rl = [ROUTE_CLASSES.index(v) for v in part["rl_q_route_label"].tolist()]
+        y_base = [ROUTE_CLASSES.index(v) for v in part["qc_only_baseline_route_label"].tolist()]
+        performance["splits"][split] = {
+            "row_count": int(len(part)),
+            "label_counts": Counter(part["stage0_training_route_label"]),
+            "label_source_counts": Counter(part["stage0_training_label_source"]),
+            "rule_label_counts": Counter(part["stage0_rule_route_label"]),
+            "gold_label_counts": Counter(part["gold_stage0_route_label"]),
+            "qc_only_baseline": macro_metrics(y_true, y_base),
+            "gnn_route_head": macro_metrics(y_true, y_gnn),
+            "rl_q_head": macro_metrics(y_true, y_rl),
+        }
+
+    write_json(args.output_root / "stage0_gnn_rl_performance_summary.json", performance)
+    print(json.dumps(json_ready({
+        "output_root": args.output_root,
+        "rows": len(route_df),
+        "training_route_label_counts": Counter(route_df["stage0_training_route_label"]),
+        "rule_route_label_counts": Counter(route_df["stage0_rule_route_label"]),
+        "gold_route_label_counts": Counter(route_df["gold_stage0_route_label"]),
+        "train_summary": train_summary,
+        "test_metrics": performance["splits"].get("test", {}),
+    }), indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

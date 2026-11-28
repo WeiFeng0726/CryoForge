@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""Build residue- and region-level AF/map compatibility evidence.
+
+This is a runtime preflight.  It does not read deposited-gold or
+human-assisted challenge coordinates.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+from collections import Counter
+from pathlib import Path
+from statistics import mean
+
+
+def read_tsv(path: Path) -> list[dict[str, str]]:
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        return list(csv.DictReader(handle, delimiter="\t"))
+
+
+def write_tsv(path: Path, rows: list[dict[str, object]], columns: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def as_float(value: object) -> float | None:
+    try:
+        result = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def parse_pdb(path: Path) -> dict[tuple[str, int, str], tuple[float, float, float]]:
+    atoms: dict[tuple[str, int, str], tuple[float, float, float]] = {}
+    for line in path.read_text(encoding="ascii", errors="ignore").splitlines():
+        if not line.startswith("ATOM  ") or len(line) < 54:
+            continue
+        if line[16] not in (" ", "A"):
+            continue
+        chain = line[21].strip() or "_"
+        residue = int(line[22:26])
+        name = line[12:16].strip()
+        atoms[(chain, residue, name)] = (
+            float(line[30:38]),
+            float(line[38:46]),
+            float(line[46:54]),
+        )
+    return atoms
+
+
+def distance(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
+    return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+
+def score_map(path: Path, column: str) -> dict[tuple[str, int], float]:
+    output: dict[tuple[str, int], float] = {}
+    for row in read_tsv(path):
+        value = as_float(row.get(column))
+        if value is None:
+            continue
+        output[(row["chain_id"], int(float(row["residue_index"])))] = value
+    return output
+
+
+def halfmap_map(path: Path) -> dict[tuple[str, int], dict[str, object]]:
+    output: dict[tuple[str, int], dict[str, object]] = {}
+    for row in read_tsv(path):
+        key = (row["chain_id"], int(float(row["residue_index"])))
+        output[key] = {
+            "class": row.get("halfmap_support_class", ""),
+            "repeatable_fraction": as_float(row.get("repeatable_halfmap_atom_fraction")),
+            "min_half_mean_z": as_float(row.get("min_half_mean_z")),
+        }
+    return output
+
+
+def map_support(q_score: float | None, halfmap_class: str) -> str:
+    if q_score is None or not halfmap_class:
+        return "unknown"
+    if q_score >= 0.45 and halfmap_class == "halfmap_supported":
+        return "supported"
+    if q_score >= 0.35 and halfmap_class in {"halfmap_supported", "halfmap_partial"}:
+        return "partial"
+    return "unsupported"
+
+
+def residue_compatibility(
+    plddt: float | None,
+    af_support: str,
+    ca_distance: float | None,
+) -> tuple[str, bool]:
+    placement_ok = ca_distance is None or ca_distance <= 1.0
+    placement_partial = ca_distance is None or ca_distance <= 2.0
+    if plddt is not None and plddt >= 90.0 and af_support == "supported" and placement_ok:
+        return "AF_HIGH_MAP_COMPATIBLE", True
+    if (
+        plddt is not None
+        and plddt >= 70.0
+        and af_support in {"supported", "partial"}
+        and placement_partial
+    ):
+        return "AF_LOW_CONFIDENCE_MAP_COMPATIBLE", True
+    if af_support == "unsupported":
+        return "AF_UNUSABLE_MAP_UNSUPPORTED", False
+    if ca_distance is not None and ca_distance > 2.0:
+        return "AF_UNUSABLE_LOCAL_PLACEMENT_CONFLICT", False
+    return "AF_AUDIT_REQUIRED", False
+
+
+def boundary_cn_distance(
+    af_atoms: dict[tuple[str, int, str], tuple[float, float, float]],
+    auto_atoms: dict[tuple[str, int, str], tuple[float, float, float]],
+    chain: str,
+    start: int,
+    end: int,
+) -> float | None:
+    modeled = sorted(
+        residue
+        for atom_chain, residue, atom_name in auto_atoms
+        if atom_chain == chain and atom_name == "CA"
+    )
+    if not modeled:
+        return None
+    if end < modeled[0]:
+        left = af_atoms.get((chain, end, "C"))
+        right = auto_atoms.get((chain, end + 1, "N"))
+    elif start > modeled[-1]:
+        left = auto_atoms.get((chain, start - 1, "C"))
+        right = af_atoms.get((chain, start, "N"))
+    else:
+        return None
+    if left is None or right is None:
+        return None
+    return distance(left, right)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--af-model", type=Path, required=True)
+    parser.add_argument("--auto-model", type=Path, required=True)
+    parser.add_argument("--alignment-tsv", type=Path, required=True)
+    parser.add_argument("--af-qscore", type=Path, required=True)
+    parser.add_argument("--auto-qscore", type=Path, required=True)
+    parser.add_argument("--af-halfmap", type=Path, required=True)
+    parser.add_argument("--auto-halfmap", type=Path, required=True)
+    parser.add_argument("--regions", type=Path)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    args = parser.parse_args()
+
+    alignment = {
+        (row["target_chain"], int(row["target_residue"])): row
+        for row in read_tsv(args.alignment_tsv)
+    }
+    af_q = score_map(args.af_qscore, "q_score")
+    auto_q = score_map(args.auto_qscore, "q_score")
+    af_halfmap = halfmap_map(args.af_halfmap)
+    auto_halfmap = halfmap_map(args.auto_halfmap)
+    af_atoms = parse_pdb(args.af_model)
+    auto_atoms = parse_pdb(args.auto_model)
+
+    residue_rows: list[dict[str, object]] = []
+    residue_lookup: dict[tuple[str, int], dict[str, object]] = {}
+    for key in sorted(alignment, key=lambda item: (item[0], item[1])):
+            chain, residue = key
+            alignment_row = alignment[key]
+            plddt = as_float(alignment_row.get("af_plddt"))
+            ca_distance = as_float(alignment_row.get("af_to_auto_ca_distance_A"))
+            af_q_value = af_q.get(key)
+            auto_q_value = auto_q.get(key)
+            af_half = af_halfmap.get(key, {})
+            auto_half = auto_halfmap.get(key, {})
+            support = map_support(af_q_value, str(af_half.get("class", "")))
+            compatibility, usable = residue_compatibility(plddt, support, ca_distance)
+            row = {
+                "chain_id": chain,
+                "residue_index": residue,
+                "af_source_residue": alignment_row.get("af_source_residue", ""),
+                "af_plddt": "" if plddt is None else plddt,
+                "af_q_score": "" if af_q_value is None else af_q_value,
+                "auto_q_score": "" if auto_q_value is None else auto_q_value,
+                "af_minus_auto_q_score": (
+                    "" if af_q_value is None or auto_q_value is None else af_q_value - auto_q_value
+                ),
+                "af_halfmap_support_class": af_half.get("class", ""),
+                "auto_halfmap_support_class": auto_half.get("class", ""),
+                "af_halfmap_repeatable_fraction": af_half.get("repeatable_fraction", ""),
+                "auto_halfmap_repeatable_fraction": auto_half.get("repeatable_fraction", ""),
+                "af_to_auto_ca_distance_A": "" if ca_distance is None else ca_distance,
+                "af_map_support_class": support,
+                "af_local_compatibility": compatibility,
+                "af_runtime_usable": str(usable).lower(),
+                "runtime_gold_used": "false",
+                "runtime_human_model_used": "false",
+            }
+            residue_rows.append(row)
+            residue_lookup[key] = row
+
+    if args.regions and args.regions.exists():
+        source_regions = read_tsv(args.regions)
+    else:
+        source_regions = [
+            {"region_id": "AF_TERM_A_N", "chain_id": "A", "start_residue": "1", "end_residue": "1"},
+            {"region_id": "AF_TERM_A_C", "chain_id": "A", "start_residue": "371", "end_residue": "374"},
+            {"region_id": "AF_TERM_B_N", "chain_id": "B", "start_residue": "1", "end_residue": "1"},
+            {"region_id": "AF_TERM_B_C", "chain_id": "B", "start_residue": "371", "end_residue": "374"},
+        ]
+
+    region_rows: list[dict[str, object]] = []
+    for source in source_regions:
+        chain = source["chain_id"]
+        start = int(float(source["start_residue"]))
+        end = int(float(source["end_residue"]))
+        rows = [
+            residue_lookup[(chain, residue)]
+            for residue in range(start, end + 1)
+            if (chain, residue) in residue_lookup
+        ]
+        classes = Counter(str(row["af_local_compatibility"]) for row in rows)
+        usable_fraction = (
+            sum(str(row["af_runtime_usable"]).lower() == "true" for row in rows) / len(rows)
+            if rows
+            else 0.0
+        )
+        q_values = [float(row["af_q_score"]) for row in rows if row["af_q_score"] != ""]
+        plddt_values = [float(row["af_plddt"]) for row in rows if row["af_plddt"] != ""]
+        half_supported_fraction = (
+            sum(row["af_halfmap_support_class"] == "halfmap_supported" for row in rows) / len(rows)
+            if rows
+            else 0.0
+        )
+        ca_values = [
+            float(row["af_to_auto_ca_distance_A"])
+            for row in rows
+            if row["af_to_auto_ca_distance_A"] != ""
+        ]
+        terminal = source.get("runtime_phenotype", "") == "terminal_missing_segment"
+        cn_distance = (
+            boundary_cn_distance(af_atoms, auto_atoms, chain, start, end) if terminal else None
+        )
+        # Preflight is deliberately wider than post-QC.  Small terminal
+        # anchor offsets can be corrected by an anchor-locked rigid shift of
+        # the inserted segment without distorting its internal geometry.
+        anchor_ok = cn_distance is None or 1.00 <= cn_distance <= 1.80
+        region_length = end - start + 1
+        high_confidence_reference = bool(plddt_values) and min(plddt_values) >= 90.0
+        weak_map_short_terminal = (
+            terminal
+            and region_length <= 2
+            and high_confidence_reference
+            and anchor_ok
+        )
+        if usable_fraction == 1.0 and half_supported_fraction >= 0.75 and anchor_ok:
+            region_class = (
+                "AF_GUIDED_HIGH_CONFIDENCE"
+                if all(name == "AF_HIGH_MAP_COMPATIBLE" for name in classes)
+                else "AF_GUIDED_LOW_CONFIDENCE"
+            )
+            af_action_allowed = True
+        elif usable_fraction >= 0.5 and anchor_ok:
+            region_class = "AF_GUIDED_LOW_CONFIDENCE_REVIEW"
+            af_action_allowed = True
+        elif weak_map_short_terminal:
+            # Weak density alone does not block a short, sequence-defined
+            # terminal completion when a high-confidence prior provides a
+            # geometrically compatible one-anchor path. This remains an
+            # explicitly low-confidence, reference-guided action.
+            region_class = "AF_GUIDED_LOW_CONFIDENCE_WEAK_MAP"
+            af_action_allowed = True
+        elif half_supported_fraction < 0.5:
+            region_class = "AF_UNUSABLE_WEAK_MAP"
+            af_action_allowed = False
+        else:
+            region_class = "AF_UNUSABLE_OR_AMBIGUOUS"
+            af_action_allowed = False
+
+        region_rows.append(
+            {
+                "region_id": source.get("region_id", ""),
+                "repair_stage_id": source.get("repair_stage_id", ""),
+                "runtime_phenotype": source.get("runtime_phenotype", ""),
+                "chain_id": chain,
+                "start_residue": start,
+                "end_residue": end,
+                "region_length": region_length,
+                "af_mean_plddt": mean(plddt_values) if plddt_values else "",
+                "af_min_plddt": min(plddt_values) if plddt_values else "",
+                "af_mean_q_score": mean(q_values) if q_values else "",
+                "af_min_q_score": min(q_values) if q_values else "",
+                "af_halfmap_supported_fraction": half_supported_fraction,
+                "af_to_auto_ca_median_A": (
+                    sorted(ca_values)[len(ca_values) // 2] if ca_values else ""
+                ),
+                "boundary_cn_distance_A": "" if cn_distance is None else cn_distance,
+                "af_usable_residue_fraction": usable_fraction,
+                "af_region_compatibility": region_class,
+                "af_guided_action_allowed": str(af_action_allowed).lower(),
+                "af_compatibility_counts": json.dumps(classes, sort_keys=True),
+                "runtime_gold_used": "false",
+                "runtime_human_model_used": "false",
+            }
+        )
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    residue_path = args.output_dir / "af_residue_compatibility.tsv"
+    region_path = args.output_dir / "af_region_compatibility.tsv"
+    write_tsv(residue_path, residue_rows, list(residue_rows[0]))
+    write_tsv(region_path, region_rows, list(region_rows[0]))
+    summary = {
+        "policy": "map_first_af_prior_preflight_v1",
+        "af_prior": str(args.af_model),
+        "residue_count": len(residue_rows),
+        "residue_compatibility_counts": Counter(
+            str(row["af_local_compatibility"]) for row in residue_rows
+        ),
+        "region_count": len(region_rows),
+        "region_compatibility_counts": Counter(
+            str(row["af_region_compatibility"]) for row in region_rows
+        ),
+        "af_guided_action_allowed_regions": sum(
+            str(row["af_guided_action_allowed"]) == "true" for row in region_rows
+        ),
+        "evidence_boundary": {
+            "runtime_inputs": [
+                "AUTO model",
+                "AlphaFold DB P00327 prior",
+                "official full map",
+                "official half maps",
+                "Q-score",
+                "AF pLDDT",
+            ],
+            "forbidden": ["human-assisted model", "deposited-gold coordinates"],
+        },
+    }
+    (args.output_dir / "af_compatibility_summary.json").write_text(
+        json.dumps(summary, indent=2, default=dict) + "\n",
+        encoding="utf-8",
+    )
+    print(json.dumps(summary, indent=2, default=dict))
+
+
+if __name__ == "__main__":
+    main()

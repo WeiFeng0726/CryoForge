@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=cfhot_ma
+#SBATCH --partition=a100
+#SBATCH --qos=a100g2
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=4
+#SBATCH --gres=gpu:a100:1
+#SBATCH --mem=64G
+#SBATCH --time=24:00:00
+#SBATCH --array=0-2%3
+#SBATCH --output=@RUN_ROOT@/logs/%x-%A_%a.out
+#SBATCH --error=@RUN_ROOT@/logs/%x-%A_%a.err
+
+set -euo pipefail
+ROOT=@RUN_ROOT@
+PY=@TOOLS_HOME@/.conda/envs/mapagent/bin/python
+mkdir -p "${ROOT}/logs"
+
+REQUEST=$("${PY}" - "${ROOT}/initial_model_job_manifest.json" "${SLURM_ARRAY_TASK_ID}" <<'PY'
+import json, sys
+rows = json.load(open(sys.argv[1]))
+print(rows[int(sys.argv[2])]["request_path"])
+PY
+)
+
+bash @TOOLS_HOME@/map_agent_suite/initial_model/run_initial_model_server.sh "${REQUEST}"

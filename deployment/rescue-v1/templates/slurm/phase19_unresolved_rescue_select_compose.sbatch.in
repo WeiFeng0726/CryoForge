@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=cfhot_rescue_compose
+#SBATCH --partition=cpu
+#SBATCH --qos=cpu96
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=32G
+#SBATCH --time=12:00:00
+#SBATCH --array=0-2%3
+#SBATCH --output=@RUN_ROOT@/logs/%x-%A_%a.out
+#SBATCH --error=@RUN_ROOT@/logs/%x-%A_%a.err
+
+set -euo pipefail
+ROOT=@RUN_ROOT@
+source "${ROOT}/slurm/common_case.sh"
+require_cnode
+load_case_row "${ROOT}" "${SLURM_ARRAY_TASK_ID}"
+PY=@TOOLS_HOME@/.conda/envs/mapagent/bin/python
+RESCUE="${RUNTIME_ROOT}/unresolved_rescue_v1"
+FINAL="${RESCUE}/final"
+mkdir -p "${FINAL}"
+
+for STAGE in 1 2 3; do
+  POSTQC="${RESCUE}/stage${STAGE}/postqc"
+  OUTCOME="${POSTQC}/stage${STAGE}_rescue_outcomes.deployable.tsv"
+  if [[ -s "${OUTCOME}" ]]; then
+    "${PY}" "${ROOT}/scripts/select_best_rescue_per_region.py" \
+      --input "${OUTCOME}" \
+      --output "${POSTQC}/stage${STAGE}_best_per_region.tsv" \
+      --summary "${POSTQC}/stage${STAGE}_best_per_region_summary.json"
+  fi
+done
+
+BASE="${RUNTIME_ROOT}/cryoforge_v1_final_after_connectivity_v2/CryoForge_v1_connectivity_v2_Stage2_3_postQC_model.cif"
+CURRENT="${BASE}"
+for STAGE in 1 2 3; do
+  POSTQC="${RESCUE}/stage${STAGE}/postqc"
+  BEST="${POSTQC}/stage${STAGE}_best_per_region.tsv"
+  SELECTED="${RESCUE}/stage${STAGE}/batch/workspace/repair_loop/rounds/round_$(printf '%03d' "${STAGE}")/selected_actions.tsv"
+  NEXT="${FINAL}/after_stage${STAGE}_rescue.cif"
+  if [[ -s "${BEST}" ]]; then
+    "${PY}" "${ROOT}/scripts/compose_accepted_action_patches.py" \
+      --base-model "${CURRENT}" --selected-actions "${SELECTED}" \
+      --outcomes "${BEST}" --output-model "${NEXT}" \
+      --audit-dir "${FINAL}/compose_stage${STAGE}"
+  else
+    "${PY}" "${ROOT}/scripts/copy_model_to_cif.py" --input "${CURRENT}" --output "${NEXT}"
+  fi
+  CURRENT="${NEXT}"
+done
+cp -f "${CURRENT}" "${FINAL}/CryoForge_postQC_rescue_v1.cif"
+find "${RESCUE}" -type f -print0 | sort -z | xargs -0 sha256sum >"${FINAL}/rescue_v1_sha256.tsv"
+date -Is >"${FINAL}/compose_complete.txt"

@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=cfhot_rescue_exec
+#SBATCH --partition=cpu
+#SBATCH --qos=cpu96
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=64G
+#SBATCH --time=48:00:00
+#SBATCH --array=0-8%6
+#SBATCH --output=@RUN_ROOT@/logs/%x-%A_%a.out
+#SBATCH --error=@RUN_ROOT@/logs/%x-%A_%a.err
+
+set -euo pipefail
+ROOT=@RUN_ROOT@
+source "${ROOT}/slurm/common_case.sh"
+require_cnode
+
+CASE_INDEX=$((SLURM_ARRAY_TASK_ID / 3))
+STAGE=$((SLURM_ARRAY_TASK_ID % 3 + 1))
+load_case_row "${ROOT}" "${CASE_INDEX}"
+
+PY=@TOOLS_HOME@/.conda/envs/mapagent/bin/python
+PANEL="${ROOT}/rescue_round_v1_20260810/${SAMPLE_ID}/panels/${SAMPLE_ID}/stage${STAGE}_rescue_actions.tsv"
+RUNROOT="${RUNTIME_ROOT}/unresolved_rescue_v1/stage${STAGE}"
+BATCH="${RUNROOT}/batch"
+ROUND="${STAGE}"
+if [[ "${STAGE}" -eq 3 ]]; then
+  SOURCE="${RUNTIME_ROOT}/stage3_source_after_connectivity_v2"
+else
+  SOURCE="${RUNTIME_ROOT}/stage2_source_after_connectivity_v2"
+fi
+
+rm -rf "${BATCH}"
+mkdir -p "${RUNROOT}" "${BATCH}"
+if [[ ! -s "${PANEL}" ]] || [[ "$(wc -l < "${PANEL}")" -le 1 ]]; then
+  printf '{"sample_id":"%s","stage":%s,"status":"no_rescue_actions"}\n' "${SAMPLE_ID}" "${STAGE}" \
+    >"${RUNROOT}/no_actions.json"
+  exit 0
+fi
+
+source @TOOLS_HOME@/apps/phenix-2.0-5936-cuda12/phenix_env.sh
+source @TOOLS_HOME@/map_agent_suite/use_map_agent_suite.sh >/dev/null
+export OMP_NUM_THREADS=4
+export OPENBLAS_NUM_THREADS=4
+export MKL_NUM_THREADS=4
+
+"${PY}" @TOOLS_HOME@/cryoem_staged_repair_agent/scripts/launch_stage23_exhaustive_batch.py \
+  --panel-tsv "${PANEL}" --source-workspace-root "${SOURCE}" \
+  --batch-root "${BATCH}" --round-index "${ROUND}" \
+  --job-prefix "cfhot_r${CASE_INDEX}s${STAGE}" \
+  --partition cpu --qos cpu96 --cpus 4 --mem-gb 16 --time-hours 46 \
+  --rows-per-task 1 --array-concurrency 4 \
+  --qc-policy-version "complex_case_unresolved_rescue_v1_stage${STAGE}" \
+  --qc-evidence-mode deployable
+
+"${PY}" "${ROOT}/scripts/patch_stage23_exec_for_localqc.py" \
+  --sbatch "${BATCH}/run_exec_array.sbatch" \
+  --executor "${ROOT}/scripts/execute_parallel_repair_task_localqc.py"
+
+EXEC_TASKS=$("${PY}" - "${BATCH}/materialization_summary.json" <<'PY'
+import json, sys
+print(int(json.load(open(sys.argv[1])).get("array_tasks", 0)))
+PY
+)
+mkdir -p "${BATCH}/logs/inline"
+if [[ "${EXEC_TASKS}" -gt 0 ]]; then
+  seq 1 "${EXEC_TASKS}" | xargs -P4 -I{} bash -c '
+    idx="$1"; batch="$2"
+    OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 \
+      SLURM_CPUS_PER_TASK=4 SLURM_ARRAY_TASK_ID="${idx}" \
+      bash "${batch}/run_exec_array.sbatch" \
+      >"${batch}/logs/inline/exec_${idx}.out" \
+      2>"${batch}/logs/inline/exec_${idx}.err"
+  ' _ {} "${BATCH}"
+fi
+bash "${BATCH}/run_finalize.sbatch"
+date -Is >"${RUNROOT}/execution_complete.txt"
+

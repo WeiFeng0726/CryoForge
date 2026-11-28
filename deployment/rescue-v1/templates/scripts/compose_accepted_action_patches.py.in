@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import re
+from pathlib import Path
+from typing import Iterable, Mapping
+
+import gemmi
+
+
+def read_tsv(path: Path) -> list[dict[str, str]]:
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        return [
+            {str(k).strip(): "" if v is None else str(v).strip() for k, v in row.items() if k is not None}
+            for row in csv.DictReader(handle, delimiter="\t")
+        ]
+
+
+def write_tsv(path: Path, rows: Iterable[Mapping[str, object]]) -> None:
+    rows = list(rows)
+    columns: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        for column in row:
+            if column not in seen:
+                columns.append(column)
+                seen.add(column)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({column: row.get(column, "") for column in columns})
+
+
+def safe_int(value: object, default: int = 0) -> int:
+    try:
+        return int(float(str(value or "").strip()))
+    except Exception:
+        return default
+
+
+def safe_float(value: object, default: float = 0.0) -> float:
+    try:
+        return float(str(value or "").strip())
+    except Exception:
+        return default
+
+
+def overlaps(a: tuple[str, int, int], b: tuple[str, int, int], buffer: int) -> bool:
+    return a[0] == b[0] and not ((a[2] + buffer) < b[1] or (b[2] + buffer) < a[1])
+
+
+def candidate_residues(path: Path, chain_id: str, start: int, end: int) -> list[gemmi.Residue]:
+    structure = gemmi.read_structure(str(path))
+    chain = structure[0].find_chain(chain_id) if len(structure) else None
+    if chain is None:
+        return []
+    return [
+        residue.clone()
+        for residue in chain
+        if getattr(residue.seqid, "num", None) is not None and start <= int(residue.seqid.num) <= end
+    ]
+
+
+def write_structure(structure: gemmi.Structure, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix.lower() in {".pdb", ".ent"}:
+        structure.write_pdb(str(path))
+    else:
+        structure.make_mmcif_document().write_file(str(path))
+
+
+def apply_patches(base_model: Path, accepted: list[dict[str, object]], output_model: Path) -> int:
+    structure = gemmi.read_structure(str(base_model))
+    if not len(structure):
+        raise RuntimeError("empty_base_structure")
+    patches: dict[str, list[tuple[int, int, list[gemmi.Residue]]]] = {}
+    for row in accepted:
+        chain_id = str(row["chain_id"])
+        start = safe_int(row["start_residue"])
+        end = safe_int(row["end_residue"])
+        residues = candidate_residues(Path(str(row["candidate_model_path"])), chain_id, start, end)
+        if not residues:
+            row["compose_status"] = "candidate_span_empty"
+            continue
+        patches.setdefault(chain_id, []).append((start, end, residues))
+        row["compose_status"] = "patch_ready"
+
+    patched = 0
+    for chain in structure[0]:
+        chain_patches = sorted(patches.get(chain.name, []), key=lambda item: item[0])
+        if not chain_patches:
+            continue
+        replacement: list[gemmi.Residue] = []
+        existing_numbers = [int(res.seqid.num) for res in chain if getattr(res.seqid, "num", None) is not None]
+        max_number = max(existing_numbers) if existing_numbers else -1
+        for residue in chain:
+            number = int(residue.seqid.num)
+            consumed = False
+            for start, end, patch_residues in chain_patches:
+                if number == start:
+                    replacement.extend(res.clone() for res in patch_residues)
+                    patched += 1
+                if start <= number <= end:
+                    consumed = True
+                    break
+            if not consumed:
+                replacement.append(residue.clone())
+        for start, _end, patch_residues in chain_patches:
+            if start > max_number:
+                replacement.extend(res.clone() for res in patch_residues)
+                patched += 1
+        for index in range(len(chain) - 1, -1, -1):
+            del chain[index]
+        for residue in sorted(replacement, key=lambda res: (int(res.seqid.num), str(res.seqid.icode), res.name)):
+            chain.add_residue(residue)
+    write_structure(structure, output_model)
+    return patched
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Compose non-overlapping post-QC accepted local patches.")
+    parser.add_argument("--base-model", type=Path, required=True)
+    parser.add_argument("--selected-actions", type=Path, required=True)
+    parser.add_argument("--outcomes", type=Path, required=True)
+    parser.add_argument("--output-model", type=Path, required=True)
+    parser.add_argument("--audit-dir", type=Path, required=True)
+    parser.add_argument("--overlap-buffer", type=int, default=1)
+    args = parser.parse_args()
+
+    selected = read_tsv(args.selected_actions)
+    outcomes = read_tsv(args.outcomes)
+    selected_by_key = {
+        (row.get("sample_id", ""), row.get("init_mode", ""), row.get("region_id", ""), row.get("action_name", "")): row
+        for row in selected
+    }
+    candidates: list[dict[str, object]] = []
+    rejected: list[dict[str, object]] = []
+    for outcome in outcomes:
+        key = (
+            outcome.get("sample_id", ""),
+            outcome.get("init_mode", ""),
+            outcome.get("region_id", ""),
+            outcome.get("action_name", ""),
+        )
+        row: dict[str, object] = {**selected_by_key.get(key, {}), **outcome}
+        decision_label = str(outcome.get("decision_label", "")).lower()
+        outcome_label = str(outcome.get("outcome_label", "")).lower()
+        accepted_decision = decision_label == "accept" or (
+            not decision_label
+            and outcome_label in {"improved", "validated_improved", "partial_improved"}
+        )
+        accepted = (
+            str(outcome.get("promotion_recommended_flag", "")).lower() == "true"
+            and accepted_decision
+            and Path(str(outcome.get("candidate_model_path", ""))).exists()
+        )
+        if accepted:
+            candidates.append(row)
+        else:
+            row["compose_status"] = "not_post_qc_accepted"
+            rejected.append(row)
+
+    accepted_rows: list[dict[str, object]] = []
+    spans: list[tuple[str, int, int]] = []
+    candidates.sort(
+        key=lambda row: (
+            -safe_float(row.get("selected_pred_q", row.get("gnn_rl_predicted_q", 0))),
+            safe_float(row.get("selected_pred_risk", row.get("gnn_rl_predicted_risk", 1))),
+            str(row.get("region_id", "")),
+        )
+    )
+    for row in candidates:
+        span = (
+            str(row.get("chain_id", "")),
+            safe_int(row.get("start_residue")),
+            safe_int(row.get("end_residue")),
+        )
+        if not span[0] or span[1] <= 0 or span[2] < span[1]:
+            row["compose_status"] = "invalid_region_span"
+            rejected.append(row)
+            continue
+        if any(overlaps(span, previous, args.overlap_buffer) for previous in spans):
+            row["compose_status"] = "overlap_with_higher_ranked_accepted_patch"
+            rejected.append(row)
+            continue
+        row["compose_status"] = "accepted_non_overlapping_patch"
+        accepted_rows.append(row)
+        spans.append(span)
+
+    patched = apply_patches(args.base_model, accepted_rows, args.output_model) if accepted_rows else 0
+    if not accepted_rows:
+        structure = gemmi.read_structure(str(args.base_model))
+        write_structure(structure, args.output_model)
+
+    args.audit_dir.mkdir(parents=True, exist_ok=True)
+    write_tsv(args.audit_dir / "accepted_patch_actions.tsv", accepted_rows)
+    write_tsv(args.audit_dir / "rejected_or_rolled_back_actions.tsv", rejected)
+    payload = {
+        "base_model": str(args.base_model.resolve()),
+        "output_model": str(args.output_model.resolve()),
+        "selected_actions": len(selected),
+        "outcome_rows": len(outcomes),
+        "post_qc_accepted_candidates": len(candidates),
+        "composed_non_overlapping_patches": len(accepted_rows),
+        "applied_patch_count": patched,
+        "rejected_or_rolled_back": len(rejected),
+        "runtime_gold_used": False,
+        "runtime_human_model_used": False,
+    }
+    (args.audit_dir / "compose_summary.json").write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

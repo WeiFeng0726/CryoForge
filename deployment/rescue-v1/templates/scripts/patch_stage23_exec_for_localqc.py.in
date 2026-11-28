@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Redirect a materialized Stage2/3 batch to candidate-only execution."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+
+SHARED_EXECUTOR = (
+    "@TOOLS_HOME@/map_agent_next_round_current/map_agent_suite/"
+    "region_actions/execute_parallel_repair_task.py"
+)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sbatch", type=Path, required=True)
+    parser.add_argument("--executor", type=Path, required=True)
+    args = parser.parse_args()
+
+    text = args.sbatch.read_text(encoding="utf-8")
+    if SHARED_EXECUTOR not in text and str(args.executor) not in text:
+        raise RuntimeError("materialized executor command was not found")
+    text = text.replace(SHARED_EXECUTOR, str(args.executor))
+    if "--skip-legacy-qc" not in text:
+        marker = "    --qc-evidence-mode"
+        if marker not in text:
+            raise RuntimeError("QC evidence argument was not found")
+        text = text.replace(marker, "    --skip-legacy-qc \\\n" + marker, 1)
+    args.sbatch.write_text(text, encoding="utf-8")
+    print(f"patched candidate-only executor: {args.sbatch}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

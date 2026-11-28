@@ -1,0 +1,290 @@
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Dict, List, Sequence
+
+import torch
+import torch.nn.functional as F
+
+from train_stage2_skipaware_gnn_rl import (
+    Stage2GraphDataset,
+    Stage2SkipAwareModel,
+    batch_to_device,
+    collate,
+    read_tsv,
+    safe_bool,
+    safe_float,
+)
+from torch.utils.data import DataLoader
+
+
+def json_ready(value: object) -> object:
+    if isinstance(value, Counter):
+        return dict(value)
+    if isinstance(value, defaultdict):
+        return {str(k): json_ready(v) for k, v in value.items()}
+    if isinstance(value, dict):
+        return {str(k): json_ready(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_ready(v) for v in value]
+    if isinstance(value, Path):
+        return str(value)
+    return value
+
+
+def write_json(path: Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(json_ready(payload), indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def format_cell(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return f"{value:.6f}".rstrip("0").rstrip(".")
+    return str(value)
+
+
+def write_tsv(path: Path, rows: Sequence[Dict[str, object]]) -> None:
+    columns: List[str] = []
+    seen = set()
+    for row in rows:
+        for column in row:
+            if column not in seen:
+                columns.append(column)
+                seen.add(column)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({column: format_cell(row.get(column, "")) for column in columns})
+
+
+def inverse_vocab(vocab: Dict[str, int]) -> Dict[int, str]:
+    return {int(index): label for label, index in vocab.items()}
+
+
+def region_key(row: Dict[str, object]) -> str:
+    return "\t".join([str(row.get("sample_id", "")), str(row.get("init_mode", "")), str(row.get("region_id", ""))])
+
+
+def load_model(run_root: Path, region_rows: Sequence[Dict[str, str]], hidden_dim: int, device: torch.device):
+    checkpoint = torch.load(run_root / "best_model.pt", map_location=device)
+    vocab = checkpoint["vocab"]
+    sample_graph = torch.load(region_rows[0]["graph_path"], map_location="cpu")
+    model = Stage2SkipAwareModel(
+        node_dim=int(sample_graph["x"].shape[-1]),
+        graph_attr_dim=int(sample_graph["graph_attr"].shape[-1]),
+        subtype_count=len(vocab["subtype"]),
+        need_count=len(vocab["need"]),
+        acceptance_count=len(vocab["acceptance"]),
+        action_count=len(vocab["action"]),
+        hidden_dim=hidden_dim,
+    ).to(device)
+    model.load_state_dict(checkpoint["model_state"])
+    model.eval()
+    return model, vocab
+
+
+def make_loader(rows: Sequence[Dict[str, str]], vocab: Dict[str, Dict[str, int]], kind: str, batch_size: int) -> DataLoader:
+    return DataLoader(Stage2GraphDataset(rows, vocab, kind), batch_size=batch_size, shuffle=False, collate_fn=collate)
+
+
+def export_region_predictions(model, vocab, rows: Sequence[Dict[str, str]], batch_size: int, device: torch.device) -> List[Dict[str, object]]:
+    subtype_vocab = inverse_vocab(vocab["subtype"])
+    need_vocab = inverse_vocab(vocab["need"])
+    acceptance_vocab = inverse_vocab(vocab["acceptance"])
+    loader = make_loader(rows, vocab, "region", batch_size)
+    out_rows: List[Dict[str, object]] = []
+    offset = 0
+    with torch.no_grad():
+        for raw in loader:
+            batch = batch_to_device(raw, device)
+            out = model.region_forward(batch)
+            n = len(raw["sample_id"])
+            subtype_prob = F.softmax(out["subtype"], dim=-1)
+            need_prob = F.softmax(out["need"], dim=-1)
+            acceptance_prob = F.softmax(out["acceptance"], dim=-1)
+            subtype_pred = subtype_prob.argmax(dim=-1).detach().cpu().tolist()
+            need_pred = need_prob.argmax(dim=-1).detach().cpu().tolist()
+            acceptance_pred = acceptance_prob.argmax(dim=-1).detach().cpu().tolist()
+            needs_action = torch.sigmoid(out["needs_action"]).detach().cpu().tolist()
+            stable = torch.sigmoid(out["stable"]).detach().cpu().tolist()
+            has_positive = torch.sigmoid(out["has_positive"]).detach().cpu().tolist()
+            severity = out["severity"].detach().cpu().tolist()
+            for i in range(n):
+                row = rows[offset + i]
+                out_rows.append({
+                    "sample_id": row.get("sample_id", ""),
+                    "init_mode": row.get("init_mode", ""),
+                    "region_id": row.get("region_id", ""),
+                    "split": row.get("split", ""),
+                    "true_level2_error_subtype": row.get("level2_error_subtype", ""),
+                    "pred_level2_error_subtype": subtype_vocab.get(subtype_pred[i], "<unk>"),
+                    "pred_subtype_confidence": float(subtype_prob[i, subtype_pred[i]].detach().cpu()),
+                    "true_need": row.get("qc_gate_repairability_status", ""),
+                    "pred_need": need_vocab.get(need_pred[i], "<unk>"),
+                    "pred_need_confidence": float(need_prob[i, need_pred[i]].detach().cpu()),
+                    "true_acceptance": row.get("qc_gate_actionability_class", ""),
+                    "pred_acceptance": acceptance_vocab.get(acceptance_pred[i], "<unk>"),
+                    "pred_acceptance_confidence": float(acceptance_prob[i, acceptance_pred[i]].detach().cpu()),
+                    "true_has_positive_action": row.get("has_positive_action", ""),
+                    "pred_has_positive_probability": float(has_positive[i]),
+                    "true_ready_for_stage2_flag": row.get("ready_for_stage2_flag", ""),
+                    "pred_needs_action_probability": float(needs_action[i]),
+                    "pred_stable_accept_probability": float(stable[i]),
+                    "true_region_severity_score": row.get("region_severity_score", ""),
+                    "pred_region_severity_score": float(severity[i]),
+                    "localpostqc_selected_action": row.get("localpostqc_selected_action", ""),
+                    "stage2_acceptance_status": row.get("stage2_acceptance_status", ""),
+                    "label_source": row.get("label_source", ""),
+                })
+            offset += n
+    return out_rows
+
+
+def export_action_predictions(model, vocab, rows: Sequence[Dict[str, str]], batch_size: int, device: torch.device) -> List[Dict[str, object]]:
+    loader = make_loader(rows, vocab, "action", batch_size)
+    out_rows: List[Dict[str, object]] = []
+    offset = 0
+    with torch.no_grad():
+        for raw in loader:
+            batch = batch_to_device(raw, device)
+            out = model.action_forward(batch)
+            n = len(raw["sample_id"])
+            q = out["q"].detach().cpu().tolist()
+            gain = out["gain"].detach().cpu().tolist()
+            risk = out["risk"].detach().cpu().tolist()
+            for i in range(n):
+                row = rows[offset + i]
+                out_row: Dict[str, object] = dict(row)
+                out_row.update({
+                    "gnn_rl_predicted_q": float(q[i]),
+                    "gnn_rl_predicted_gain": float(gain[i]),
+                    "gnn_rl_predicted_risk": float(risk[i]),
+                    "gnn_rl_model_version": "stage2_gapinsert_rescue_v3_20260622",
+                })
+                out_rows.append(out_row)
+            offset += n
+    return out_rows
+
+
+def build_selection(region_pred_rows: Sequence[Dict[str, object]], action_pred_rows: Sequence[Dict[str, object]], stable_margin: float) -> List[Dict[str, object]]:
+    region_pred_by_key = {region_key(row): row for row in region_pred_rows}
+    grouped: Dict[str, List[Dict[str, object]]] = defaultdict(list)
+    for row in action_pred_rows:
+        if safe_bool(row.get("action_legal_flag", "true")):
+            grouped[region_key(row)].append(row)
+
+    selected: List[Dict[str, object]] = []
+    for key, group in sorted(grouped.items()):
+        region = region_pred_by_key.get(key, {})
+        ranked = sorted(group, key=lambda row: safe_float(row.get("gnn_rl_predicted_q"), -999.0), reverse=True)
+        top = ranked[0]
+        skip_rows = [row for row in group if row.get("action_name") == "SKIP_STAGE2_STABLE_ACCEPT"]
+        skip = skip_rows[0] if skip_rows else None
+        reason = "top_q_action"
+        stable_prob = safe_float(region.get("pred_stable_accept_probability"), 0.0)
+        if skip is not None and stable_prob >= 0.70:
+            if safe_float(skip.get("gnn_rl_predicted_q"), -999.0) >= safe_float(top.get("gnn_rl_predicted_q"), -999.0) - stable_margin:
+                top = skip
+                reason = "stable_accept_skip_guard"
+        if skip is not None and safe_float(top.get("gnn_rl_predicted_risk"), 0.0) >= 0.80:
+            top = skip
+            reason = "high_risk_skip_guard"
+
+        oracle = sorted(group, key=lambda row: safe_float(row.get("q_target"), -999.0), reverse=True)[0]
+        flagged = [row for row in group if safe_bool(row.get("best_action_flag"))]
+        if flagged:
+            oracle = sorted(flagged, key=lambda row: safe_float(row.get("q_target"), -999.0), reverse=True)[0]
+
+        row_out = {
+            "sample_id": top.get("sample_id", ""),
+            "init_mode": top.get("init_mode", ""),
+            "region_id": top.get("region_id", ""),
+            "split": top.get("split", ""),
+            "level2_error_subtype": top.get("level2_error_subtype", ""),
+            "pred_need": region.get("pred_need", ""),
+            "pred_acceptance": region.get("pred_acceptance", ""),
+            "pred_has_positive_probability": region.get("pred_has_positive_probability", ""),
+            "pred_stable_accept_probability": region.get("pred_stable_accept_probability", ""),
+            "selected_action": top.get("action_name", ""),
+            "selected_pred_q": top.get("gnn_rl_predicted_q", ""),
+            "selected_pred_gain": top.get("gnn_rl_predicted_gain", ""),
+            "selected_pred_risk": top.get("gnn_rl_predicted_risk", ""),
+            "selection_reason": reason,
+            "selected_training_label": top.get("training_label", ""),
+            "selected_deployable_outcome": top.get("deployable_outcome", ""),
+            "selected_reward_class": top.get("reward_class", ""),
+            "selected_action_output_dir": top.get("action_output_dir", ""),
+            "oracle_best_action": oracle.get("action_name", ""),
+            "oracle_q_target": oracle.get("q_target", ""),
+            "oracle_training_label": oracle.get("training_label", ""),
+            "oracle_reward_class": oracle.get("reward_class", ""),
+            "selected_matches_oracle": str(top.get("action_name", "") == oracle.get("action_name", "")).lower(),
+            "candidate_count": len(group),
+        }
+        selected.append(row_out)
+    return selected
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Export Stage2 skip-aware GNN/RL predictions and selected actions.")
+    parser.add_argument("--workspace-root", type=Path, required=True)
+    parser.add_argument("--run-root", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--batch-size", type=int, default=512)
+    parser.add_argument("--hidden-dim", type=int, default=96)
+    parser.add_argument("--stable-margin", type=float, default=0.05)
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    region_rows = read_tsv(args.workspace_root / "stage1_region_train.tsv")
+    action_rows = read_tsv(args.workspace_root / "stage1_action_train.tsv")
+    if not region_rows or not action_rows:
+        raise RuntimeError("Empty Stage2 workspace tables.")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model, vocab = load_model(args.run_root, region_rows, args.hidden_dim, device)
+    region_pred = export_region_predictions(model, vocab, region_rows, args.batch_size, device)
+    action_pred = export_action_predictions(model, vocab, action_rows, args.batch_size, device)
+    selected = build_selection(region_pred, action_pred, args.stable_margin)
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    region_path = args.output_dir / "stage2_v3_region_predictions.tsv"
+    action_path = args.output_dir / "stage2_v3_action_predictions.tsv"
+    selected_path = args.output_dir / "stage2_v3_selected_actions.tsv"
+    write_tsv(region_path, region_pred)
+    write_tsv(action_path, action_pred)
+    write_tsv(selected_path, selected)
+    summary = {
+        "workspace_root": args.workspace_root,
+        "run_root": args.run_root,
+        "region_rows": len(region_pred),
+        "action_rows": len(action_pred),
+        "selected_regions": len(selected),
+        "device": str(device),
+        "selected_action_counts": Counter(str(row.get("selected_action", "")) for row in selected),
+        "selection_reason_counts": Counter(str(row.get("selection_reason", "")) for row in selected),
+        "selected_matches_oracle_counts": Counter(str(row.get("selected_matches_oracle", "")) for row in selected),
+        "split_counts": Counter(str(row.get("split", "")) for row in selected),
+        "outputs": {
+            "region_predictions": region_path,
+            "action_predictions": action_path,
+            "selected_actions": selected_path,
+        },
+    }
+    write_json(args.output_dir / "stage2_v3_prediction_selection_summary.json", summary)
+    print(json.dumps(json_ready(summary), indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

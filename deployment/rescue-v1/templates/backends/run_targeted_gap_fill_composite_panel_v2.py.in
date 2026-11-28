@@ -1,0 +1,708 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence
+
+import gemmi  # type: ignore
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run true targeted gap fill followed by local backbone RSR and strict gap QC for one panel row."
+    )
+    parser.add_argument("--panel", required=True)
+    parser.add_argument("--row-index", type=int, default=int(os.environ.get("SLURM_ARRAY_TASK_ID", "0") or 0))
+    parser.add_argument("--output-root", required=True)
+    parser.add_argument("--targeted-gap-script", required=True)
+    parser.add_argument("--coot-script", required=True)
+    parser.add_argument("--python", default=sys.executable)
+    parser.add_argument("--coot-mini-rsr", default="/opt/ccpem-1.6.0/bin/coot-mini-rsr")
+    parser.add_argument("--max-missing-residues", type=int, default=12)
+    parser.add_argument("--coot-timeout-seconds", type=int, default=600)
+    parser.add_argument("--allow-low-confidence-linear", action="store_true")
+    parser.add_argument("--min-ca-ca-distance", type=float, default=2.8)
+    parser.add_argument("--max-ca-ca-distance", type=float, default=5.0)
+    parser.add_argument("--min-c-n-distance", type=float, default=1.0)
+    parser.add_argument("--max-c-n-distance", type=float, default=2.2)
+    parser.add_argument("--residual-rsr-pass-limit", type=int, default=4)
+    parser.add_argument("--residual-rsr-window-flank", type=int, default=1)
+    return parser.parse_args()
+
+
+def read_tsv(path: Path) -> List[Dict[str, str]]:
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle, delimiter="\t"))
+
+
+def write_tsv(path: Path, rows: Sequence[Mapping[str, object]], columns: Sequence[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(columns), delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({column: row.get(column, "") for column in columns})
+
+
+def dump_json(path: Path, payload: Mapping[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def load_json(path: Path) -> Dict[str, object]:
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def run_command(command: Sequence[str], cwd: Optional[Path] = None) -> Dict[str, object]:
+    started = datetime.now().isoformat(timespec="seconds")
+    proc = subprocess.run(command, cwd=str(cwd) if cwd else None, text=True, capture_output=True)
+    return {
+        "command": list(command),
+        "return_code": proc.returncode,
+        "started_at": started,
+        "finished_at": datetime.now().isoformat(timespec="seconds"),
+        "stdout": proc.stdout[-8000:],
+        "stderr": proc.stderr[-8000:],
+    }
+
+
+def atom_pos(residue: gemmi.Residue, name: str) -> Optional[gemmi.Position]:
+    for atom in residue:
+        if atom.name.strip() == name:
+            return atom.pos
+    return None
+
+
+def distance(a: Optional[gemmi.Position], b: Optional[gemmi.Position]) -> Optional[float]:
+    if a is None or b is None:
+        return None
+    return math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2)
+
+
+def truthy(value: object) -> bool:
+    return str(value).strip().lower() in {"1", "true", "yes", "y", "spatial_gap", "spatial"}
+
+
+def residue_number(residue: gemmi.Residue) -> Optional[int]:
+    try:
+        return int(residue.seqid.num)
+    except Exception:
+        return None
+
+
+def residue_id_string(residue: gemmi.Residue) -> str:
+    insertion = str(residue.seqid.icode or "").strip()
+    return f"{int(residue.seqid.num)}{insertion}"
+
+
+def residue_id_number(value: object, default: int) -> int:
+    match = re.match(r"^(-?\d+)", str(value).strip())
+    if not match:
+        return int(default)
+    return int(match.group(1))
+
+
+def chain_by_id(structure: gemmi.Structure, chain_id: str) -> Optional[gemmi.Chain]:
+    for model in structure:
+        for chain in model:
+            if chain.name.strip() == chain_id:
+                return chain
+    return None
+
+
+def strict_range_status(
+    model_path: Path,
+    chain_id: str,
+    start: int,
+    end: int,
+    *,
+    min_ca_ca_distance: float = 2.8,
+    max_ca_ca_distance: float = 5.0,
+    min_c_n_distance: float = 1.0,
+    max_c_n_distance: float = 2.2,
+) -> Dict[str, object]:
+    if not str(model_path) or str(model_path) == "." or model_path.is_dir():
+        return {"model_exists": False, "path_invalid": True, "strictly_filled": False}
+    if not model_path.exists():
+        return {"model_exists": False, "strictly_filled": False}
+    structure = gemmi.read_structure(str(model_path))
+    chain = chain_by_id(structure, chain_id)
+    if chain is None:
+        return {"model_exists": True, "chain_found": False, "strictly_filled": False}
+    residues = {res.seqid.num: res for res in chain if res.seqid.num is not None}
+    missing = [resno for resno in range(start, end + 1) if resno not in residues]
+    breaks: List[Dict[str, object]] = []
+    pairs: List[Dict[str, object]] = []
+    for left in range(start, end):
+        right = left + 1
+        left_res = residues.get(left)
+        right_res = residues.get(right)
+        if left_res is None or right_res is None:
+            breaks.append({"left": left, "right": right, "reason": "missing_pair"})
+            continue
+        ca = distance(atom_pos(left_res, "CA"), atom_pos(right_res, "CA"))
+        cn = distance(atom_pos(left_res, "C"), atom_pos(right_res, "N"))
+        pair = {
+            "left": left,
+            "right": right,
+            "ca_distance": round(ca, 3) if ca is not None else "",
+            "c_n_distance": round(cn, 3) if cn is not None else "",
+        }
+        pairs.append(pair)
+        if (
+            ca is None
+            or cn is None
+            or ca > max_ca_ca_distance
+            or ca < min_ca_ca_distance
+            or cn > max_c_n_distance
+            or cn < min_c_n_distance
+        ):
+            breaks.append({**pair, "reason": "geometric_break"})
+    return {
+        "model_exists": True,
+        "chain_found": True,
+        "range_start": start,
+        "range_end": end,
+        "present_residue_count": len([resno for resno in range(start, end + 1) if resno in residues]),
+        "missing_residue_count": len(missing),
+        "missing_residue_numbers": missing,
+        "break_count": len(breaks),
+        "breaks": breaks,
+        "pairs": pairs,
+        "strictly_filled": not missing and not breaks,
+    }
+
+
+def spatial_gap_status(
+    model_path: Path,
+    chain_id: str,
+    start: int,
+    end: int,
+    expected_inserted_count: int,
+    *,
+    min_ca_ca_distance: float = 2.8,
+    max_ca_ca_distance: float = 5.0,
+    min_c_n_distance: float = 1.0,
+    max_c_n_distance: float = 2.2,
+) -> Dict[str, object]:
+    if not str(model_path) or str(model_path) == "." or model_path.is_dir():
+        return {"model_exists": False, "path_invalid": True, "strictly_filled": False, "spatial_gap_mode": True}
+    if not model_path.exists():
+        return {"model_exists": False, "strictly_filled": False, "spatial_gap_mode": True}
+    structure = gemmi.read_structure(str(model_path))
+    chain = chain_by_id(structure, chain_id)
+    if chain is None:
+        return {"model_exists": True, "chain_found": False, "strictly_filled": False, "spatial_gap_mode": True}
+    residues = list(chain)
+    left_index: Optional[int] = None
+    right_index: Optional[int] = None
+    for idx, residue in enumerate(residues):
+        resno = residue_number(residue)
+        if resno == int(start) and left_index is None:
+            left_index = idx
+            continue
+        if resno == int(end) and left_index is not None:
+            right_index = idx
+            break
+    if left_index is None or right_index is None or right_index <= left_index:
+        return {
+            "model_exists": True,
+            "chain_found": True,
+            "range_start": start,
+            "range_end": end,
+            "expected_inserted_count": int(expected_inserted_count),
+            "inserted_between_anchor_count": 0,
+            "missing_residue_count": int(expected_inserted_count),
+            "break_count": 1,
+            "breaks": [{"left": start, "right": end, "reason": "spatial_anchor_pair_not_found"}],
+            "strictly_filled": False,
+            "spatial_gap_mode": True,
+        }
+    between = residues[left_index + 1 : right_index]
+    path = [residues[left_index]] + list(between) + [residues[right_index]]
+    breaks: List[Dict[str, object]] = []
+    pairs: List[Dict[str, object]] = []
+    for left_res, right_res in zip(path, path[1:]):
+        ca = distance(atom_pos(left_res, "CA"), atom_pos(right_res, "CA"))
+        cn = distance(atom_pos(left_res, "C"), atom_pos(right_res, "N"))
+        pair = {
+            "left": residue_id_string(left_res),
+            "right": residue_id_string(right_res),
+            "ca_distance": round(ca, 3) if ca is not None else "",
+            "c_n_distance": round(cn, 3) if cn is not None else "",
+        }
+        pairs.append(pair)
+        if (
+            ca is None
+            or cn is None
+            or ca > max_ca_ca_distance
+            or ca < min_ca_ca_distance
+            or cn > max_c_n_distance
+            or cn < min_c_n_distance
+        ):
+            breaks.append({**pair, "reason": "geometric_break"})
+    missing_count = max(0, int(expected_inserted_count) - len(between))
+    return {
+        "model_exists": True,
+        "chain_found": True,
+        "range_start": start,
+        "range_end": end,
+        "expected_inserted_count": int(expected_inserted_count),
+        "inserted_between_anchor_count": len(between),
+        "inserted_between_anchor_ids": ",".join(residue_id_string(residue) for residue in between),
+        "missing_residue_count": missing_count,
+        "break_count": len(breaks),
+        "breaks": breaks,
+        "pairs": pairs,
+        "strictly_filled": missing_count == 0 and not breaks,
+        "spatial_gap_mode": True,
+    }
+
+
+def range_status_for_row(
+    model_path: Path,
+    row: Mapping[str, str],
+    chain_id: str,
+    start: int,
+    end: int,
+    **kwargs: object,
+) -> Dict[str, object]:
+    if truthy(row.get("spatial_gap_mode", "")):
+        expected = int(float(row.get("forced_missing_residue_count") or row.get("missing_residue_count") or 0))
+        return spatial_gap_status(model_path, chain_id, start, end, expected, **kwargs)  # type: ignore[arg-type]
+    return strict_range_status(model_path, chain_id, start, end, **kwargs)  # type: ignore[arg-type]
+
+
+def safe_id(row: Mapping[str, str], index: int) -> str:
+    parts = [
+        f"{index:02d}",
+        row.get("sample_id", "sample"),
+        row.get("init_mode", "mode"),
+        row.get("chain_id", "chain"),
+        f"{row.get('start_residue', 'start')}_{row.get('end_residue', 'end')}",
+    ]
+    return "_".join(str(part).replace("/", "_").replace(" ", "_") for part in parts)
+
+
+def classify_confidence(
+    final_status: Mapping[str, object],
+    targeted_summary: Mapping[str, object],
+    row: Mapping[str, str],
+) -> Dict[str, object]:
+    if not bool(final_status.get("strictly_filled")):
+        return {
+            "final_label": "not_filled",
+            "confidence_label": "failed_strict_gapfill_qc",
+            "confidence_reason": "missing residues or peptide geometry breaks remain",
+        }
+    map_supports = targeted_summary.get("map_supports") or []
+    if isinstance(map_supports, list) and map_supports:
+        all_map_supported = all(str(item.get("map_support_class", "")) == "path_density_supported" for item in map_supports if isinstance(item, dict))
+        any_map_supported = any(str(item.get("map_support_class", "")) == "path_density_supported" for item in map_supports if isinstance(item, dict))
+    else:
+        all_map_supported = str(row.get("map_support_class", "")) == "map_supported"
+        any_map_supported = all_map_supported
+    build_infos = targeted_summary.get("build_infos") or []
+    prior_used = any(
+        isinstance(info, dict) and str(info.get("prior_fragment_status", "")).startswith("prior_fragment_transformed")
+        for info in build_infos if isinstance(info, dict)
+    )
+    if all_map_supported:
+        return {
+            "final_label": "gap_filled_high_confidence",
+            "confidence_label": "high_confidence_map_supported",
+            "confidence_reason": "gap filled, local peptide geometry passes, and inserted path has full/half-map support",
+        }
+    if prior_used and any_map_supported:
+        return {
+            "final_label": "gap_filled_low_confidence",
+            "confidence_label": "low_confidence_reference_guided",
+            "confidence_reason": "gap filled with local reference guidance and partial map support",
+        }
+    if prior_used:
+        return {
+            "final_label": "gap_filled_low_confidence",
+            "confidence_label": "low_confidence_reference_only",
+            "confidence_reason": "gap filled geometrically, but map support is weak/unknown; keep as reference-guided",
+        }
+    return {
+        "final_label": "gap_filled_low_confidence",
+        "confidence_label": "low_confidence_geometry_only",
+        "confidence_reason": "gap filled geometrically without strong map/reference evidence",
+    }
+
+
+def max_pair_distance(status: Mapping[str, object], field: str) -> float:
+    values: List[float] = []
+    for row in status.get("pairs", []) or []:
+        if not isinstance(row, dict):
+            continue
+        value = row.get(field, "")
+        try:
+            values.append(float(value))
+        except Exception:
+            continue
+    return max(values) if values else float("inf")
+
+
+def run_backbone_rsr(
+    *,
+    args: argparse.Namespace,
+    row: Mapping[str, str],
+    input_model: Path,
+    output_dir: Path,
+    selection: str,
+    parameter_profile: str,
+) -> Dict[str, object]:
+    command = [
+        args.python,
+        args.coot_script,
+        "--workspace-root",
+        row["workspace_root"],
+        "--sample-id",
+        row["sample_id"],
+        "--init-mode",
+        row["init_mode"],
+        "--region-id",
+        row["region_id"],
+        "--action-name",
+        "BACKBONE_ONLY_RSR",
+        "--output-dir",
+        str(output_dir),
+        "--selection",
+        selection,
+        "--full-map-path",
+        row["full_map_path"],
+        "--init-model-path",
+        str(input_model),
+        "--prior-model-path",
+        row.get("prior_model_path", ""),
+        "--fasta-path",
+        row.get("fasta_path", ""),
+        "--resolution",
+        row.get("resolution", ""),
+        "--coot-mini-rsr",
+        args.coot_mini_rsr,
+        "--coot-parameter-profile",
+        parameter_profile,
+        "--coot-timeout-seconds",
+        str(args.coot_timeout_seconds),
+    ]
+    output_dir.mkdir(parents=True, exist_ok=True)
+    run = run_command(command)
+    (output_dir / "backbone_rsr.stdout.log").write_text(str(run.get("stdout", "")), encoding="utf-8")
+    (output_dir / "backbone_rsr.stderr.log").write_text(str(run.get("stderr", "")), encoding="utf-8")
+    summary = load_json(output_dir / "coot_action_summary.json")
+    outputs = summary.get("outputs") if isinstance(summary.get("outputs"), dict) else {}
+    candidate = outputs.get("candidate_model_path") if isinstance(outputs, dict) else ""
+    return {
+        "run": run,
+        "summary": summary,
+        "candidate_model": str(candidate or ""),
+        "status": summary.get("status", ""),
+    }
+
+
+def residual_break_selection(chain_id: str, break_row: Mapping[str, object], start: int, end: int, flank: int) -> str:
+    left = residue_id_number(break_row.get("left"), start)
+    right = residue_id_number(break_row.get("right"), left + 1)
+    sub_start = max(start, left - int(flank))
+    sub_end = min(end, right + int(flank))
+    return f"chain {chain_id} and resseq {sub_start}:{sub_end}"
+
+
+def main() -> int:
+    args = parse_args()
+    panel = read_tsv(Path(args.panel))
+    if args.row_index < 1 or args.row_index > len(panel):
+        raise SystemExit(f"--row-index must be 1..{len(panel)}, got {args.row_index}")
+    row = panel[args.row_index - 1]
+    out_dir = Path(args.output_root) / safe_id(row, args.row_index)
+    targeted_dir = out_dir / "targeted_gap_fill"
+    rsr_dir = out_dir / "backbone_rsr"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    chain_id = row["chain_id"]
+    start = int(row["start_residue"])
+    end = int(row["end_residue"])
+    status_kwargs = {
+        "min_ca_ca_distance": float(args.min_ca_ca_distance),
+        "max_ca_ca_distance": float(args.max_ca_ca_distance),
+        "min_c_n_distance": float(args.min_c_n_distance),
+        "max_c_n_distance": float(args.max_c_n_distance),
+    }
+    before_status = range_status_for_row(Path(row["init_model_path"]), row, chain_id, start, end, **status_kwargs)
+
+    targeted_cmd = [
+        args.python,
+        args.targeted_gap_script,
+        "--workspace-root",
+        row["workspace_root"],
+        "--sample-id",
+        row["sample_id"],
+        "--init-mode",
+        row["init_mode"],
+        "--region-id",
+        row["region_id"],
+        "--action-name",
+        "TARGETED_GAP_FILL_V2",
+        "--output-dir",
+        str(targeted_dir),
+        "--selection",
+        row["selection"],
+        "--full-map-path",
+        row["full_map_path"],
+        "--half-map1-path",
+        row.get("half_map1_path", ""),
+        "--half-map2-path",
+        row.get("half_map2_path", ""),
+        "--init-model-path",
+        row["init_model_path"],
+        "--prior-model-path",
+        row.get("prior_model_path", ""),
+        "--fasta-path",
+        row.get("fasta_path", ""),
+        "--resolution",
+        row.get("resolution", ""),
+        "--max-missing-residues",
+        str(args.max_missing_residues),
+        "--min-ca-ca-distance",
+        str(args.min_ca_ca_distance),
+        "--max-ca-ca-distance",
+        str(args.max_ca_ca_distance),
+        "--min-c-n-distance",
+        str(args.min_c_n_distance),
+        "--max-c-n-distance",
+        str(args.max_c_n_distance),
+    ]
+    if args.allow_low_confidence_linear:
+        targeted_cmd.append("--allow-low-confidence-linear")
+    if truthy(row.get("spatial_gap_mode", "")):
+        targeted_cmd.append("--spatial-gap-mode")
+        targeted_cmd.extend(
+            [
+                "--forced-missing-residue-count",
+                str(row.get("forced_missing_residue_count") or row.get("missing_residue_count") or 0),
+            ]
+        )
+    targeted_run = run_command(targeted_cmd)
+    (out_dir / "targeted_gap_fill.stdout.log").write_text(str(targeted_run.get("stdout", "")), encoding="utf-8")
+    (out_dir / "targeted_gap_fill.stderr.log").write_text(str(targeted_run.get("stderr", "")), encoding="utf-8")
+    targeted_summary = load_json(targeted_dir / "targeted_gap_fill_summary.json")
+    targeted_model = targeted_summary.get("output_model_cif") or targeted_summary.get("candidate_model_path")
+    targeted_model_path = Path(str(targeted_model)) if targeted_model else None
+    targeted_status = (
+        range_status_for_row(targeted_model_path, row, chain_id, start, end, **status_kwargs)
+        if targeted_model_path is not None
+        else {"model_exists": False, "strictly_filled": False}
+    )
+
+    rsr_summary: Dict[str, object] = {}
+    rsr_model_path = targeted_model_path
+    rsr_run: Dict[str, object] = {"skipped": True, "reason": "targeted_gap_fill_failed"}
+    if (
+        int(args.residual_rsr_pass_limit) > 0
+        and targeted_model_path is not None
+        and targeted_model_path.exists()
+        and int(targeted_summary.get("inserted_residue_count") or 0) > 0
+    ):
+        if (end - start + 1) <= 8:
+            rsr_result = run_backbone_rsr(
+                args=args,
+                row=row,
+                input_model=targeted_model_path,
+                output_dir=rsr_dir,
+                selection=row["selection"],
+                parameter_profile="conservative_geometry",
+            )
+            rsr_run = rsr_result["run"] if isinstance(rsr_result.get("run"), dict) else rsr_run
+            rsr_summary = rsr_result["summary"] if isinstance(rsr_result.get("summary"), dict) else {}
+            candidate = rsr_result.get("candidate_model", "")
+            if candidate:
+                rsr_model_path = Path(str(candidate))
+        else:
+            rsr_summary = {
+                "status": "skipped",
+                "reason": "whole_region_rsr_window_too_large_use_residual_event_windows",
+                "window_residue_count": end - start + 1,
+            }
+
+    final_status = range_status_for_row(rsr_model_path, row, chain_id, start, end, **status_kwargs) if rsr_model_path is not None else targeted_status
+    residual_events: List[Dict[str, object]] = []
+    current_model_path = rsr_model_path
+    for pass_index in range(1, int(args.residual_rsr_pass_limit) + 1):
+        if current_model_path is None or not current_model_path.exists():
+            break
+        breaks = [b for b in final_status.get("breaks", []) if isinstance(b, dict)]
+        geometric_breaks = [b for b in breaks if str(b.get("reason", "")) == "geometric_break"]
+        if not geometric_breaks:
+            break
+        chosen_break = geometric_breaks[0]
+        before_break_count = int(final_status.get("break_count") or 0)
+        selection = residual_break_selection(
+            chain_id,
+            chosen_break,
+            start,
+            end,
+            int(args.residual_rsr_window_flank),
+        )
+        event_dir = out_dir / f"residual_rsr_pass_{pass_index:02d}_{chosen_break.get('left')}_{chosen_break.get('right')}"
+        event_result = run_backbone_rsr(
+            args=args,
+            row=row,
+            input_model=current_model_path,
+            output_dir=event_dir,
+            selection=selection,
+            parameter_profile="expanded_context",
+        )
+        candidate = str(event_result.get("candidate_model") or "")
+        after_status = final_status
+        if candidate and Path(candidate).exists():
+            current_model_path = Path(candidate)
+            rsr_model_path = current_model_path
+            after_status = range_status_for_row(current_model_path, row, chain_id, start, end, **status_kwargs)
+            final_status = after_status
+        after_break_count = int(after_status.get("break_count") or 0)
+        residual_events.append(
+            {
+                "pass_index": pass_index,
+                "selection": selection,
+                "chosen_break": chosen_break,
+                "before_break_count": before_break_count,
+                "after_break_count": after_break_count,
+                "status": event_result.get("status", ""),
+                "candidate_model": candidate,
+                "output_dir": str(event_dir),
+            }
+        )
+        if after_break_count >= before_break_count:
+            break
+
+    final_class = classify_confidence(final_status, targeted_summary, row)
+    if str(final_class.get("final_label", "")) == "not_filled":
+        before_missing_numbers = before_status.get("missing_residue_numbers", []) or []
+        final_missing_numbers = final_status.get("missing_residue_numbers", []) or []
+        before_missing_count = (
+            len(before_missing_numbers)
+            if before_missing_numbers
+            else int(before_status.get("missing_residue_count") or 0)
+        )
+        final_missing_count = (
+            len(final_missing_numbers)
+            if final_missing_numbers
+            else int(final_status.get("missing_residue_count") or 0)
+        )
+        before_break_count = int(before_status.get("break_count") or 0)
+        final_break_count = int(final_status.get("break_count") or 0)
+        inserted_count = int(targeted_summary.get("inserted_residue_count") or 0)
+        before_ca_max = max_pair_distance(before_status, "ca_distance")
+        final_ca_max = max_pair_distance(final_status, "ca_distance")
+        before_cn_max = max_pair_distance(before_status, "c_n_distance")
+        final_cn_max = max_pair_distance(final_status, "c_n_distance")
+        connectivity_improved = (
+            final_missing_count < before_missing_count
+            or final_break_count < before_break_count
+            or final_ca_max + 1e-6 < before_ca_max
+            or final_cn_max + 1e-6 < before_cn_max
+        )
+        if inserted_count > 0 and connectivity_improved:
+            final_class = {
+                "final_label": "partial_connectivity_improved",
+                "confidence_label": "partial_stage1_connectivity_improve",
+                "confidence_reason": "inserted backbone improved gap/connectivity but strict peptide geometry is not fully resolved",
+            }
+    payload: Dict[str, object] = {
+        "row_index": args.row_index,
+        "sample_id": row.get("sample_id", ""),
+        "init_mode": row.get("init_mode", ""),
+        "region_id": row.get("region_id", ""),
+        "chain_id": chain_id,
+        "start_residue": start,
+        "end_residue": end,
+        "gap_class": row.get("gap_class", ""),
+        "spatial_gap_mode": row.get("spatial_gap_mode", ""),
+        "forced_missing_residue_count": row.get("forced_missing_residue_count", ""),
+        "selection": row.get("selection", ""),
+        "before_status": before_status,
+        "targeted_status": targeted_status,
+        "final_status": final_status,
+        "targeted_return_code": targeted_run.get("return_code", ""),
+        "rsr_return_code": rsr_run.get("return_code", ""),
+        "targeted_action_status": targeted_summary.get("status", ""),
+        "targeted_inserted_residue_count": targeted_summary.get("inserted_residue_count", ""),
+        "targeted_strategy": targeted_summary.get("strategy", ""),
+        "targeted_sequence_identity_statuses": targeted_summary.get("sequence_identity_statuses", ""),
+        "targeted_inserted_one_letter_sequences": targeted_summary.get("inserted_one_letter_sequences", ""),
+        "targeted_inserted_residue_names": targeted_summary.get("inserted_residue_names", ""),
+        "targeted_sequence_guided_sidechain_statuses": targeted_summary.get("sequence_guided_sidechain_statuses", ""),
+        "targeted_output_model": str(targeted_model_path) if targeted_model_path is not None else "",
+        "rsr_output_model": str(rsr_model_path) if rsr_model_path is not None else "",
+        "rsr_status": rsr_summary.get("status", ""),
+        "rsr_elapsed_seconds": (rsr_summary.get("run") or {}).get("elapsed_seconds", "") if isinstance(rsr_summary.get("run"), dict) else "",
+        "residual_rsr_events": residual_events,
+        "residual_rsr_pass_count": len(residual_events),
+        **final_class,
+    }
+    dump_json(out_dir / "composite_gap_fill_summary.json", payload)
+    columns = [
+        "row_index",
+        "sample_id",
+        "init_mode",
+        "region_id",
+        "chain_id",
+        "start_residue",
+        "end_residue",
+        "gap_class",
+        "spatial_gap_mode",
+        "forced_missing_residue_count",
+        "final_label",
+        "confidence_label",
+        "confidence_reason",
+        "targeted_action_status",
+        "targeted_inserted_residue_count",
+        "targeted_strategy",
+        "targeted_sequence_identity_statuses",
+        "targeted_inserted_one_letter_sequences",
+        "targeted_inserted_residue_names",
+        "targeted_sequence_guided_sidechain_statuses",
+        "rsr_status",
+        "rsr_elapsed_seconds",
+        "residual_rsr_pass_count",
+        "before_missing",
+        "before_inserted_between_anchor_count",
+        "before_break_count",
+        "final_missing",
+        "final_inserted_between_anchor_count",
+        "final_break_count",
+        "final_strict",
+        "targeted_output_model",
+        "rsr_output_model",
+    ]
+    row_out = {
+        **payload,
+        "before_missing": ",".join(str(x) for x in before_status.get("missing_residue_numbers", [])),
+        "before_inserted_between_anchor_count": before_status.get("inserted_between_anchor_count", ""),
+        "before_break_count": before_status.get("break_count", ""),
+        "final_missing": ",".join(str(x) for x in final_status.get("missing_residue_numbers", [])),
+        "final_inserted_between_anchor_count": final_status.get("inserted_between_anchor_count", ""),
+        "final_break_count": final_status.get("break_count", ""),
+        "final_strict": final_status.get("strictly_filled", ""),
+    }
+    write_tsv(out_dir / "composite_gap_fill_summary.tsv", [row_out], columns)
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

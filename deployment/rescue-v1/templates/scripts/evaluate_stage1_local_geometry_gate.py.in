@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Gold-free local geometry gate for one Stage1 gap-fill candidate."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--before-model", type=Path, required=True)
+    parser.add_argument("--after-model", type=Path, required=True)
+    parser.add_argument("--chain", required=True)
+    parser.add_argument("--start-residue", type=int, required=True)
+    parser.add_argument("--end-residue", type=int, required=True)
+    parser.add_argument("--buffer-residues", type=int, default=2)
+    parser.add_argument("--cache-dir", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--max-local-rama-increase", type=int, default=0)
+    parser.add_argument("--max-local-cbeta-increase", type=int, default=0)
+    parser.add_argument("--max-local-clash-increase", type=int, default=2)
+    parser.add_argument("--max-global-rama-pp-increase", type=float, default=0.50)
+    parser.add_argument("--max-global-cbeta-pp-increase", type=float, default=0.25)
+    parser.add_argument("--max-global-clashscore-increase", type=float, default=2.0)
+    parser.add_argument("--max-global-clashscore-fold", type=float, default=1.08)
+    return parser.parse_args()
+
+
+def dump_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def load_json(path: Path) -> dict[str, Any]:
+    with path.open(encoding="utf-8") as handle:
+        value = json.load(handle)
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected JSON object: {path}")
+    return value
+
+
+def file_hash(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def run_validation(model: Path, cache_dir: Path) -> dict[str, Any]:
+    key = file_hash(model)
+    root = cache_dir / key
+    summary_path = root / "geometry_summary.json"
+    if summary_path.exists():
+        return load_json(summary_path)
+
+    root.mkdir(parents=True, exist_ok=True)
+    commands = {
+        "ramalyze": [
+            "phenix.ramalyze",
+            str(model),
+            "outliers_only=True",
+            "--json",
+            "--json-filename",
+            str(root / "ramalyze.json"),
+        ],
+        "cbetadev": [
+            "phenix.cbetadev",
+            str(model),
+            "outliers_only=True",
+            "--json",
+            "--json-filename",
+            str(root / "cbetadev.json"),
+        ],
+        "clashscore": [
+            "phenix.clashscore",
+            str(model),
+            "--json",
+            "--json-filename",
+            str(root / "clashscore.json"),
+        ],
+    }
+    return_codes: dict[str, int] = {}
+    for name, command in commands.items():
+        with (root / f"{name}.stdout.log").open("w", encoding="utf-8") as stdout, (
+            root / f"{name}.stderr.log"
+        ).open("w", encoding="utf-8") as stderr:
+            return_codes[name] = subprocess.run(
+                command, stdout=stdout, stderr=stderr, check=False
+            ).returncode
+
+    required = [root / f"{name}.json" for name in commands]
+    complete = all(
+        return_codes.get(name) == 0 and path.exists() and path.stat().st_size > 0
+        for name, path in zip(commands, required)
+    )
+    summary = {
+        "model": str(model),
+        "model_sha256": key,
+        "cache_dir": str(root),
+        "return_codes": return_codes,
+        "complete": complete,
+        "ramalyze": str(root / "ramalyze.json"),
+        "cbetadev": str(root / "cbetadev.json"),
+        "clashscore": str(root / "clashscore.json"),
+    }
+    dump_json(summary_path, summary)
+    return summary
+
+
+def clean_chain(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def clean_resseq(value: Any) -> int | None:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def summary_row(data: dict[str, Any]) -> dict[str, Any]:
+    rows = data.get("summary_results", {})
+    if isinstance(rows, dict):
+        for row in rows.values():
+            if isinstance(row, dict):
+                return row
+    return {}
+
+
+def metric(data: dict[str, Any], key: str) -> float | None:
+    value = summary_row(data).get(key)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def local_outlier_count(data: dict[str, Any], chain: str, low: int, high: int) -> int:
+    rows = data.get("flat_results", [])
+    if not isinstance(rows, list):
+        return 0
+    count = 0
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("outlier", True):
+            continue
+        resseq = clean_resseq(row.get("resseq"))
+        if clean_chain(row.get("chain_id")) == chain and resseq is not None and low <= resseq <= high:
+            count += 1
+    return count
+
+
+def local_clash_count(data: dict[str, Any], chain: str, low: int, high: int) -> int:
+    rows = data.get("flat_results", [])
+    if not isinstance(rows, list):
+        return 0
+    count = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        left = (
+            clean_chain(row.get("chain_id")),
+            clean_resseq(row.get("resseq")),
+        )
+        right = (
+            clean_chain(row.get("target_chain_id")),
+            clean_resseq(row.get("target_resseq")),
+        )
+        if any(item[0] == chain and item[1] is not None and low <= item[1] <= high for item in (left, right)):
+            count += 1
+    return count
+
+
+def main() -> int:
+    args = parse_args()
+    low = args.start_residue - args.buffer_residues
+    high = args.end_residue + args.buffer_residues
+    before_run = run_validation(args.before_model, args.cache_dir)
+    after_run = run_validation(args.after_model, args.cache_dir)
+
+    checks: list[dict[str, Any]] = []
+
+    def add_check(name: str, passed: bool, **details: Any) -> None:
+        checks.append({"name": name, "passed": bool(passed), **details})
+
+    add_check(
+        "geometry_qc_completed",
+        bool(before_run.get("complete")) and bool(after_run.get("complete")),
+        before_return_codes=before_run.get("return_codes", {}),
+        after_return_codes=after_run.get("return_codes", {}),
+    )
+
+    if before_run.get("complete") and after_run.get("complete"):
+        before_rama = load_json(Path(str(before_run["ramalyze"])))
+        after_rama = load_json(Path(str(after_run["ramalyze"])))
+        before_cbeta = load_json(Path(str(before_run["cbetadev"])))
+        after_cbeta = load_json(Path(str(after_run["cbetadev"])))
+        before_clash = load_json(Path(str(before_run["clashscore"])))
+        after_clash = load_json(Path(str(after_run["clashscore"])))
+
+        local_specs = [
+            (
+                "local_rama_outliers_non_regression",
+                local_outlier_count(before_rama, args.chain, low, high),
+                local_outlier_count(after_rama, args.chain, low, high),
+                args.max_local_rama_increase,
+            ),
+            (
+                "local_cbeta_outliers_non_regression",
+                local_outlier_count(before_cbeta, args.chain, low, high),
+                local_outlier_count(after_cbeta, args.chain, low, high),
+                args.max_local_cbeta_increase,
+            ),
+            (
+                "local_clashes_non_regression",
+                local_clash_count(before_clash, args.chain, low, high),
+                local_clash_count(after_clash, args.chain, low, high),
+                args.max_local_clash_increase,
+            ),
+        ]
+        for name, before, after, allowed in local_specs:
+            add_check(
+                name,
+                after - before <= allowed,
+                before_count=before,
+                after_count=after,
+                delta=after - before,
+                allowed_increase=allowed,
+            )
+
+        global_specs = [
+            (
+                "global_rama_outliers_non_regression",
+                metric(before_rama, "outlier_percentage"),
+                metric(after_rama, "outlier_percentage"),
+                args.max_global_rama_pp_increase,
+            ),
+            (
+                "global_cbeta_outliers_non_regression",
+                metric(before_cbeta, "outlier_percentage"),
+                metric(after_cbeta, "outlier_percentage"),
+                args.max_global_cbeta_pp_increase,
+            ),
+        ]
+        for name, before, after, allowed in global_specs:
+            delta = None if before is None or after is None else after - before
+            add_check(
+                name,
+                delta is not None and delta <= allowed,
+                before_percentage=before,
+                after_percentage=after,
+                delta_percentage_points=delta,
+                allowed_increase_percentage_points=allowed,
+            )
+
+        clash_before = metric(before_clash, "clashscore")
+        clash_after = metric(after_clash, "clashscore")
+        clash_limit = None
+        if clash_before is not None:
+            clash_limit = max(
+                clash_before + args.max_global_clashscore_increase,
+                clash_before * args.max_global_clashscore_fold,
+            )
+        add_check(
+            "global_clashscore_non_regression",
+            clash_after is not None and clash_limit is not None and clash_after <= clash_limit,
+            before_clashscore=clash_before,
+            after_clashscore=clash_after,
+            maximum_allowed=clash_limit,
+        )
+
+    passed = all(check["passed"] for check in checks)
+    payload = {
+        "status": "accepted" if passed else "rollback_geometry_regression",
+        "accepted": passed,
+        "runtime_gold_used": False,
+        "region": {
+            "chain_id": args.chain,
+            "start_residue": args.start_residue,
+            "end_residue": args.end_residue,
+            "buffered_start": low,
+            "buffered_end": high,
+        },
+        "before_model": str(args.before_model),
+        "after_model": str(args.after_model),
+        "checks": checks,
+        "failed_checks": [check["name"] for check in checks if not check["passed"]],
+        "before_qc": before_run,
+        "after_qc": after_run,
+    }
+    dump_json(args.output, payload)
+    print(json.dumps(payload, indent=2))
+    return 0 if passed else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

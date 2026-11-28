@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+"""Build leakage-safe runtime assets from a ModelAngelo initial model.
+
+The deposited model is deliberately not an input. Chain assignment is inferred
+from the supplied target sequences, and AlphaFold priors are placed using only
+coordinates shared with the generated initial model.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import gzip
+import hashlib
+import json
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+
+import gemmi
+import numpy as np
+from Bio.Align import PairwiseAligner
+
+
+AA3_TO_1 = {
+    "ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C",
+    "GLN": "Q", "GLU": "E", "GLY": "G", "HIS": "H", "ILE": "I",
+    "LEU": "L", "LYS": "K", "MET": "M", "PHE": "F", "PRO": "P",
+    "SER": "S", "THR": "T", "TRP": "W", "TYR": "Y", "VAL": "V",
+    "MSE": "M", "SEC": "U", "PYL": "O",
+}
+CHAIN_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+
+@dataclass
+class ResidueRecord:
+    chain: str
+    number: int
+    name: str
+    atom_lines: list[str]
+
+
+@dataclass
+class AlignmentResult:
+    target_chain: str
+    source_chain: str
+    score: float
+    identity: float
+    source_coverage: float
+    target_coverage: float
+    source_to_target: dict[int, int]
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def parse_fasta(path: Path) -> list[tuple[str, str, str]]:
+    entries: list[tuple[str, str, str]] = []
+    header = ""
+    chunks: list[str] = []
+    for raw in path.read_text(encoding="utf-8").splitlines() + [">END"]:
+        if raw.startswith(">"):
+            if header:
+                header_fields = [field.strip() for field in header.split("|")]
+                chain_field = next(
+                    (field for field in header_fields if field.startswith("Chain ")),
+                    "",
+                )
+                chain = chain_field.removeprefix("Chain ").split("[", 1)[0].strip()
+                if len(chain) != 1:
+                    raise ValueError(f"Expected one-character target chain in FASTA header: {header}")
+                entries.append((chain, header, "".join(chunks).strip().upper()))
+            header = raw[1:].strip()
+            chunks = []
+        else:
+            chunks.append(raw.strip())
+    return entries
+
+
+def model_to_pdb(source: Path, destination: Path) -> None:
+    structure = gemmi.read_structure(str(source))
+    structure.remove_alternative_conformations()
+    structure.write_pdb(str(destination))
+
+
+def parse_pdb_residues(path: Path) -> list[ResidueRecord]:
+    residues: list[ResidueRecord] = []
+    current_key: tuple[str, int, str] | None = None
+    current_lines: list[str] = []
+    current_atom_names: set[str] = set()
+
+    def flush() -> None:
+        nonlocal current_key, current_lines, current_atom_names
+        if current_key is not None and current_lines:
+            residues.append(ResidueRecord(*current_key, list(current_lines)))
+        current_key = None
+        current_lines = []
+        current_atom_names = set()
+
+    for line in path.read_text(encoding="ascii", errors="ignore").splitlines():
+        if line.startswith(("TER", "ENDMDL")):
+            flush()
+            continue
+        if not line.startswith(("ATOM  ", "HETATM")) or len(line) < 54:
+            continue
+        if line[16] not in (" ", "A"):
+            continue
+        chain = line[21].strip() or "_"
+        try:
+            number = int(line[22:26])
+        except ValueError:
+            continue
+        name = line[17:20].strip()
+        if name not in AA3_TO_1:
+            continue
+        key = (chain, number, name)
+        atom_name = line[12:16].strip()
+        # ModelAngelo may emit overlapping fragments with the same source
+        # chain and residue numbering. Keep those as separate residue
+        # occurrences instead of merging their atom lists into duplicate atom
+        # labels. The later segment-aware alignment selects one target copy.
+        if current_key is not None and (key != current_key or atom_name in current_atom_names):
+            flush()
+        if current_key is None:
+            current_key = key
+        current_lines.append(line)
+        current_atom_names.add(atom_name)
+    flush()
+    return residues
+
+
+def group_chains(residues: list[ResidueRecord]) -> dict[str, list[ResidueRecord]]:
+    output: dict[str, list[ResidueRecord]] = {}
+    for residue in residues:
+        output.setdefault(residue.chain, []).append(residue)
+    return output
+
+
+def residue_atom_xyz(residue: ResidueRecord, atom_name: str) -> np.ndarray | None:
+    for line in residue.atom_lines:
+        if line[12:16].strip() == atom_name:
+            return np.array(
+                [float(line[30:38]), float(line[38:46]), float(line[46:54])],
+                dtype=float,
+            )
+    return None
+
+
+def split_source_segments(
+    source_chains: dict[str, list[ResidueRecord]],
+) -> list[tuple[str, str, list[ResidueRecord]]]:
+    """Split ModelAngelo chains at numbering or coordinate discontinuities."""
+
+    segments: list[tuple[str, str, list[ResidueRecord]]] = []
+    for source_chain, residues in source_chains.items():
+        current: list[ResidueRecord] = []
+        chain_segments: list[list[ResidueRecord]] = []
+        for residue in residues:
+            split = False
+            if current:
+                previous = current[-1]
+                if residue.number != previous.number + 1:
+                    split = True
+                else:
+                    previous_c = residue_atom_xyz(previous, "C")
+                    current_n = residue_atom_xyz(residue, "N")
+                    previous_ca = residue_atom_xyz(previous, "CA")
+                    current_ca = residue_atom_xyz(residue, "CA")
+                    if previous_c is not None and current_n is not None:
+                        split = np.linalg.norm(previous_c - current_n) > 2.2
+                    elif previous_ca is not None and current_ca is not None:
+                        split = np.linalg.norm(previous_ca - current_ca) > 4.8
+            if split and current:
+                chain_segments.append(current)
+                current = []
+            current.append(residue)
+        if current:
+            chain_segments.append(current)
+        for segment_index, segment in enumerate(chain_segments, start=1):
+            segments.append((f"{source_chain}:{segment_index}", source_chain, segment))
+    return segments
+
+
+def align_sequences(target_chain: str, target: str, source_chain: str, source: str) -> AlignmentResult:
+    aligner = PairwiseAligner()
+    aligner.mode = "local"
+    aligner.match_score = 2.0
+    aligner.mismatch_score = -1.0
+    aligner.open_gap_score = -4.0
+    aligner.extend_gap_score = -0.25
+    alignment = aligner.align(target, source)[0]
+    mapping: dict[int, int] = {}
+    identities = 0
+    for (ta, tb), (sa, sb) in zip(alignment.aligned[0], alignment.aligned[1]):
+        for target_index, source_index in zip(range(ta, tb), range(sa, sb)):
+            mapping[source_index] = target_index
+            identities += int(target[target_index] == source[source_index])
+    aligned = len(mapping)
+    return AlignmentResult(
+        target_chain=target_chain,
+        source_chain=source_chain,
+        score=float(alignment.score),
+        identity=identities / aligned if aligned else 0.0,
+        source_coverage=aligned / len(source) if source else 0.0,
+        target_coverage=aligned / len(target) if target else 0.0,
+        source_to_target=mapping,
+    )
+
+
+def rewrite_atom(line: str, serial: int, chain: str, residue_number: int, xyz: np.ndarray | None = None) -> str:
+    padded = line.ljust(80)
+    coords = padded[30:54]
+    if xyz is not None:
+        coords = f"{xyz[0]:8.3f}{xyz[1]:8.3f}{xyz[2]:8.3f}"
+    if len(chain) != 1:
+        raise ValueError(f"PDB output requires a one-character chain ID, got {chain!r}")
+    return (
+        # Rebuild columns 21-22 explicitly. Gemmi can place a source chain in
+        # column 21 when converting mmCIF to PDB; preserving padded[20] here
+        # would concatenate that source ID with the canonical target ID.
+        f"{padded[:6]}{serial:5d}{padded[11:20]} {chain}{residue_number:4d}"
+        f"{padded[26:30]}{coords}{padded[54:80]}"
+    ).rstrip()
+
+
+def canonicalize_model(
+    raw_pdb: Path,
+    target_entries: list[tuple[str, str, str]],
+    output_pdb: Path,
+    runtime_fasta: Path,
+    mapping_tsv: Path,
+) -> dict[str, object]:
+    residues = parse_pdb_residues(raw_pdb)
+    source_chains = group_chains(residues)
+    source_segments = split_source_segments(source_chains)
+    targets = {chain: sequence for chain, _, sequence in target_entries}
+    alignments: list[AlignmentResult] = []
+    segment_meta: dict[str, tuple[str, list[ResidueRecord]]] = {}
+    for segment_id, source_chain, segment_residues in source_segments:
+        segment_meta[segment_id] = (source_chain, segment_residues)
+        if len(segment_residues) < 3:
+            continue
+        source_sequence = "".join(AA3_TO_1[residue.name] for residue in segment_residues)
+        candidates = [
+            align_sequences(target_chain, target_sequence, segment_id, source_sequence)
+            for target_chain, target_sequence in targets.items()
+        ]
+        best = max(candidates, key=lambda row: (row.identity * row.source_coverage, row.score))
+        if (
+            best.identity >= 0.55
+            and best.source_coverage >= 0.45
+            and len(best.source_to_target) >= 3
+        ):
+            alignments.append(best)
+
+    alignment_by_segment = {row.source_chain: row for row in alignments}
+    selected: dict[tuple[str, int], tuple[float, ResidueRecord, int]] = {}
+    overflow: list[ResidueRecord] = []
+    mapping_rows: list[dict[str, object]] = []
+    for segment_id, source_chain, segment_residues in source_segments:
+        alignment = alignment_by_segment.get(segment_id)
+        for source_index, residue in enumerate(segment_residues):
+            target_index = alignment.source_to_target.get(source_index) if alignment else None
+            if alignment is None or target_index is None:
+                overflow.append(residue)
+                continue
+            target_residue = target_index + 1
+            confidence = alignment.identity * alignment.source_coverage + len(residue.atom_lines) / 1000.0
+            key = (alignment.target_chain, target_residue)
+            previous = selected.get(key)
+            if previous is None or confidence > previous[0]:
+                if previous is not None:
+                    overflow.append(previous[1])
+                selected[key] = (confidence, residue, source_index)
+            else:
+                overflow.append(residue)
+            mapping_rows.append({
+                "source_chain": source_chain,
+                "source_segment": segment_id,
+                "source_residue": residue.number,
+                "target_chain": alignment.target_chain,
+                "target_residue": target_residue,
+                "alignment_identity": f"{alignment.identity:.6f}",
+                "source_coverage": f"{alignment.source_coverage:.6f}",
+            })
+
+    used_chains = set(targets)
+    extra_chain_iter = (chain for chain in CHAIN_ALPHABET if chain not in used_chains)
+    overflow_groups = group_chains(overflow)
+    overflow_chain_map = {source: next(extra_chain_iter) for source in overflow_groups}
+    output_lines = [
+        "REMARK 950 CRYOFORGE RUNTIME INITIAL MODEL",
+        "REMARK 950 CHAIN MAPPING USED TARGET SEQUENCES AND MODELANGELO OUTPUT ONLY",
+        "REMARK 950 DEPOSITED MODEL WAS NOT USED",
+    ]
+    serial = 1
+    for target_chain in targets:
+        for (chain, number), (_, residue, _) in sorted(selected.items()):
+            if chain != target_chain:
+                continue
+            for atom_line in residue.atom_lines:
+                output_lines.append(rewrite_atom(atom_line, serial, chain, number))
+                serial += 1
+        output_lines.append("TER")
+    for source_chain, chain_residues in overflow_groups.items():
+        extra_chain = overflow_chain_map[source_chain]
+        for index, residue in enumerate(chain_residues, start=1):
+            for atom_line in residue.atom_lines:
+                output_lines.append(rewrite_atom(atom_line, serial, extra_chain, index))
+                serial += 1
+        output_lines.append("TER")
+        mapping_rows.append({
+            "source_chain": source_chain,
+            "source_segment": "unmapped_or_overlap",
+            "source_residue": "unmapped_or_overlap",
+            "target_chain": extra_chain,
+            "target_residue": f"1-{len(chain_residues)}",
+            "alignment_identity": "",
+            "source_coverage": "",
+        })
+    output_lines.append("END")
+    output_pdb.write_text("\n".join(output_lines) + "\n", encoding="ascii")
+
+    fasta_lines: list[str] = []
+    for chain, header, sequence in target_entries:
+        fasta_lines.extend([f">{header}|chain_{chain}|residues_1_{len(sequence)}", sequence])
+    for source_chain, extra_chain in overflow_chain_map.items():
+        fasta_lines.extend([
+            f">unmapped_ModelAngelo_fragment_{source_chain}|chain_{extra_chain}|residues_1_0",
+            "",
+        ])
+    runtime_fasta.write_text("\n".join(fasta_lines) + "\n", encoding="ascii")
+
+    with mapping_tsv.open("w", encoding="utf-8", newline="") as handle:
+        fieldnames = ["source_chain", "source_segment", "source_residue", "target_chain", "target_residue", "alignment_identity", "source_coverage"]
+        writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter="\t")
+        writer.writeheader()
+        writer.writerows(mapping_rows)
+
+    return {
+        "source_chain_count": len(source_chains),
+        "source_segment_count": len(source_segments),
+        "mapped_source_segment_count": len(alignment_by_segment),
+        "mapped_source_chain_count": len(
+            {segment_meta[segment_id][0] for segment_id in alignment_by_segment}
+        ),
+        "target_chain_count": len(targets),
+        "mapped_target_residue_count": len(selected),
+        "unmapped_or_overlap_residue_count": len(overflow),
+        "unmapped_output_chains": overflow_chain_map,
+        "chain_alignments": [
+            {
+                "source_segment": row.source_chain,
+                "source_chain": segment_meta[row.source_chain][0],
+                "target_chain": row.target_chain,
+                "score": row.score,
+                "identity": row.identity,
+                "source_coverage": row.source_coverage,
+                "target_coverage": row.target_coverage,
+            }
+            for row in alignments
+        ],
+    }
+
+
+def atom_xyz(line: str) -> np.ndarray:
+    return np.array([float(line[30:38]), float(line[38:46]), float(line[46:54])], dtype=float)
+
+
+def ca_lookup(residues: list[ResidueRecord]) -> dict[tuple[str, int], tuple[np.ndarray, float]]:
+    output: dict[tuple[str, int], tuple[np.ndarray, float]] = {}
+    for residue in residues:
+        for line in residue.atom_lines:
+            if line[12:16].strip() == "CA":
+                b = float(line[60:66]) if len(line) >= 66 else 0.0
+                output[(residue.chain, residue.number)] = (atom_xyz(line), b)
+                break
+    return output
+
+
+def kabsch(moving: np.ndarray, fixed: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    mc = moving.mean(axis=0)
+    fc = fixed.mean(axis=0)
+    u, _, vt = np.linalg.svd((moving - mc).T @ (fixed - fc))
+    rotation = vt.T @ u.T
+    if np.linalg.det(rotation) < 0:
+        vt[-1] *= -1
+        rotation = vt.T @ u.T
+    return rotation, fc - rotation @ mc
+
+
+def robust_fit(moving: np.ndarray, fixed: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    keep = np.ones(len(moving), dtype=bool)
+    for _ in range(4):
+        rotation, translation = kabsch(moving[keep], fixed[keep])
+        distances = np.linalg.norm(moving @ rotation.T + translation - fixed, axis=1)
+        threshold = max(3.0, float(np.quantile(distances[keep], 0.75)) * 1.5)
+        new_keep = distances <= threshold
+        if new_keep.sum() < 5 or np.array_equal(new_keep, keep):
+            break
+        keep = new_keep
+    rotation, translation = kabsch(moving[keep], fixed[keep])
+    return rotation, translation, keep
+
+
+def place_af_priors(
+    af_root: Path,
+    canonical_model: Path,
+    target_entries: list[tuple[str, str, str]],
+    output_pdb: Path,
+    alignment_tsv: Path,
+) -> dict[str, object]:
+    auto_residues = parse_pdb_residues(canonical_model)
+    auto_ca = ca_lookup(auto_residues)
+    af_files = sorted(af_root.glob("*/AF-*-model_v6.pdb"))
+    targets = {chain: sequence for chain, _, sequence in target_entries}
+    af_records = []
+    for path in af_files:
+        residues = parse_pdb_residues(path)
+        sequence = "".join(AA3_TO_1[row.name] for row in residues)
+        af_records.append((path, residues, sequence))
+
+    output_lines = [
+        "REMARK 950 CRYOFORGE ALPHAFOLD COMPOSITE PRIOR",
+        "REMARK 950 PLACEMENT USED THE GENERATED INITIAL MODEL ONLY",
+        "REMARK 950 DEPOSITED MODEL WAS NOT USED",
+    ]
+    alignment_rows: list[dict[str, object]] = []
+    summaries = []
+    serial = 1
+    for target_chain, target_sequence in targets.items():
+        candidates = []
+        for path, residues, sequence in af_records:
+            result = align_sequences(target_chain, target_sequence, path.stem, sequence)
+            candidates.append((result.identity * result.target_coverage, result, path, residues))
+        if not candidates:
+            continue
+        _, result, path, residues = max(candidates, key=lambda row: (row[0], row[1].score))
+        if result.identity < 0.65 or len(result.source_to_target) < 8:
+            summaries.append({"target_chain": target_chain, "status": "no_compatible_af_sequence", "best_identity": result.identity})
+            continue
+        af_ca = ca_lookup(residues)
+        shared = []
+        for source_index, target_index in result.source_to_target.items():
+            source_residue = residues[source_index]
+            source_key = (source_residue.chain, source_residue.number)
+            target_key = (target_chain, target_index + 1)
+            if source_key in af_ca and target_key in auto_ca and af_ca[source_key][1] >= 60:
+                shared.append((source_index, target_index, af_ca[source_key][0], auto_ca[target_key][0]))
+        if len(shared) < 5:
+            summaries.append({"target_chain": target_chain, "status": "insufficient_initial_model_anchors", "shared_ca": len(shared)})
+            continue
+        moving = np.vstack([row[2] for row in shared])
+        fixed = np.vstack([row[3] for row in shared])
+        rotation, translation, keep = robust_fit(moving, fixed)
+        distances = np.linalg.norm(moving @ rotation.T + translation - fixed, axis=1)
+        residue_to_target = {
+            residues[source_index].number: target_index + 1
+            for source_index, target_index in result.source_to_target.items()
+        }
+        for residue in residues:
+            target_number = residue_to_target.get(residue.number)
+            if target_number is None:
+                continue
+            for line in residue.atom_lines:
+                xyz = rotation @ atom_xyz(line) + translation
+                output_lines.append(rewrite_atom(line, serial, target_chain, target_number, xyz))
+                serial += 1
+        output_lines.append("TER")
+        distance_lookup = {target_index + 1: float(distance) for (_, target_index, _, _), distance in zip(shared, distances)}
+        for source_index, target_index in result.source_to_target.items():
+            residue = residues[source_index]
+            plddt = ""
+            for line in residue.atom_lines:
+                if line[12:16].strip() == "CA":
+                    plddt = line[60:66].strip()
+                    break
+            alignment_rows.append({
+                "target_chain": target_chain,
+                "target_residue": target_index + 1,
+                "af_source_residue": residue.number,
+                "af_plddt": plddt,
+                "af_to_auto_ca_distance_A": "" if target_index + 1 not in distance_lookup else f"{distance_lookup[target_index + 1]:.6f}",
+                "af_source_model": path.name,
+            })
+        summaries.append({
+            "target_chain": target_chain,
+            "status": "placed",
+            "af_source": str(path),
+            "sequence_identity": result.identity,
+            "target_coverage": result.target_coverage,
+            "shared_ca_count": len(shared),
+            "robust_fit_ca_count": int(keep.sum()),
+            "ca_rmsd_A": float(np.sqrt(np.mean(distances[keep] ** 2))),
+            "ca_distance_median_A": float(np.median(distances[keep])),
+        })
+    output_lines.append("END")
+    output_pdb.write_text("\n".join(output_lines) + "\n", encoding="ascii")
+    with alignment_tsv.open("w", encoding="utf-8", newline="") as handle:
+        fields = ["target_chain", "target_residue", "af_source_residue", "af_plddt", "af_to_auto_ca_distance_A", "af_source_model"]
+        writer = csv.DictWriter(handle, fieldnames=fields, delimiter="\t")
+        writer.writeheader()
+        writer.writerows(alignment_rows)
+    return {"available_af_models": len(af_files), "placed_chain_count": sum(row["status"] == "placed" for row in summaries), "chains": summaries}
+
+
+def decompress(source: Path, destination: Path) -> None:
+    if destination.exists() and destination.stat().st_size > 0:
+        return
+    with gzip.open(source, "rb") as src, destination.open("wb") as dst:
+        shutil.copyfileobj(src, dst, length=8 * 1024 * 1024)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sample-dir", type=Path, required=True)
+    parser.add_argument("--pdb-id", required=True)
+    parser.add_argument("--emd-id", required=True)
+    args = parser.parse_args()
+
+    sample = args.sample_dir.resolve()
+    output = sample / "runtime_inputs"
+    output.mkdir(parents=True, exist_ok=True)
+    exact = sample / "results" / "modelangelo_with_sequence" / "backend_output" / "backend_output.cif"
+    candidates = [exact] if exact.exists() else sorted((sample / "results" / "modelangelo_with_sequence").rglob("*.cif"))
+    if not candidates:
+        raise FileNotFoundError("ModelAngelo output CIF was not found")
+    model_cif = max(candidates, key=lambda path: path.stat().st_size)
+    target_fasta = sample / "rcsb" / f"{args.pdb_id.lower()}_protein.fasta"
+    target_entries = parse_fasta(target_fasta)
+
+    raw_pdb = output / "modelangelo_raw.pdb"
+    canonical_pdb = output / "modelangelo_init_runtime_canonical.pdb"
+    runtime_fasta = output / "runtime_chain_sequences.fasta"
+    chain_mapping = output / "modelangelo_chain_mapping.tsv"
+    model_to_pdb(model_cif, raw_pdb)
+    mapping_summary = canonicalize_model(raw_pdb, target_entries, canonical_pdb, runtime_fasta, chain_mapping)
+
+    full_map = output / f"emd_{args.emd_id}.map"
+    half1 = output / f"emd_{args.emd_id}_half_map_1.map"
+    half2 = output / f"emd_{args.emd_id}_half_map_2.map"
+    decompress(sample / "emdb" / f"emd_{args.emd_id}.map.gz", full_map)
+    decompress(sample / "emdb" / f"emd_{args.emd_id}_half_map_1.map.gz", half1)
+    decompress(sample / "emdb" / f"emd_{args.emd_id}_half_map_2.map.gz", half2)
+
+    af_model = output / "af_composite_init_placed.pdb"
+    af_alignment = output / "af_composite_residue_alignment.tsv"
+    af_summary = place_af_priors(sample / "afdb", canonical_pdb, target_entries, af_model, af_alignment)
+    summary = {
+        "sample_dir": str(sample),
+        "modelangelo_source": str(model_cif),
+        "runtime_gold_used": False,
+        "runtime_deposited_model_used": False,
+        "chain_mapping": mapping_summary,
+        "af_prior": af_summary,
+        "outputs": {
+            "initial_model": str(canonical_pdb),
+            "runtime_fasta": str(runtime_fasta),
+            "full_map": str(full_map),
+            "half_map_1": str(half1),
+            "half_map_2": str(half2),
+            "af_composite": str(af_model),
+            "af_alignment": str(af_alignment),
+        },
+    }
+    summary["sha256"] = {
+        key: sha256(Path(value)) for key, value in summary["outputs"].items()
+    }
+    (output / "runtime_assets_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

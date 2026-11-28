@@ -1,0 +1,151 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=23mm,top=22mm,bottom=21mm,headheight=15pt]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,tgheros,microtype}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{graphicx,booktabs,tabularx,array,enumitem,xcolor,listings,upquote,fancyhdr,titlesec}
+\definecolor{ink}{HTML}{233640}\definecolor{sea}{HTML}{266578}\definecolor{pale}{HTML}{F2F6F6}
+\usepackage[colorlinks=true,urlcolor=sea,linkcolor=sea,pdftitle={CryoForge User Manual: Running the 9W9H repair}]{hyperref}
+\pagestyle{fancy}\fancyhf{}\fancyhead[L]{\small CryoForge User Manual}\fancyhead[R]{\small 9W9H / Kinesin-2--KAP3}
+\fancyfoot[L]{\footnotesize Existing-model repair}\fancyfoot[R]{\footnotesize\thepage}\renewcommand{\headrulewidth}{0.35pt}
+\setlength{\parindent}{0pt}\setlength{\parskip}{5pt}
+\setlist[enumerate]{leftmargin=*,itemsep=3pt,topsep=3pt}
+\titleformat{\section}{\Large\bfseries\color{ink}}{\thesection}{.55em}{}
+\titleformat{\subsection}{\large\bfseries\color{sea}}{}{0pt}{}
+\titlespacing*{\section}{0pt}{2pt}{5pt}\titlespacing*{\subsection}{0pt}{8pt}{2pt}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\renewcommand{\arraystretch}{1.16}
+\lstset{basicstyle=\ttfamily\small,upquote=true,backgroundcolor=\color{pale},frame=none,columns=fullflexible,
+ keepspaces=true,showstringspaces=false,breaklines=true,xleftmargin=4pt,aboveskip=4pt,belowskip=4pt}
+\begin{document}\color{ink}
+{\Huge\bfseries CryoForge User Manual}\par
+{\large Running the 9W9H Kinesin-2--KAP3 repair from input to final model}\par
+\section{Install the software and confirm access}
+This tutorial starts from a ModelAngelo initial model, submits a new repair of 9W9H (EMD-65777, 2.83~\AA), checks the resulting QC records and downloads the final coordinates. It uses the historical rescue-v1 compute workflow underlying manuscript Fig.~6B. No deposited model is supplied to the repair.
+
+\subsection{Where the software comes from}
+The manuscript gives \url{https://github.com/WeiFeng0726/CryoForge} as its code repository. With repository access, use the documented installation procedure below in a Python~3.10+ virtual environment. Have your administrator specify the supported revision; record the commit actually installed.
+\begin{lstlisting}
+git clone https://github.com/WeiFeng0726/CryoForge.git
+cd CryoForge
+git rev-parse HEAD
+python -m pip install -e .
+python scripts/validate_configs.py
+\end{lstlisting}
+If cloning requires authorization, request read access or a versioned source distribution from the maintainer. A successful configuration check tests the policy files; it does not install the compute engine or execute a repair.
+
+\subsection{What must be deployed separately}
+\begin{tabularx}{\linewidth}{@{}L{35mm}Y@{}}
+\toprule\textbf{Component} & \textbf{What you need it for}\\ \midrule
+Policy and reporting code & Configuration, routing and reporting utilities. The historical repository documentation describes these separately from end-to-end repair.\\
+Scientific compute site & Required for Sections 3--4: frozen rescue-v1 adapters and policies, model weights, initial-model/chain preparation, AFDB prior placement, FSC-Q, map validation (Chimera/MapQ), Phenix/MolProbity and geometry/repair tools including Coot. The historical driver expects Slurm and compatible compute-node names and paths.\\
+Web workstation & Optional input form and initial diagnostics. The inspected version does not dispatch a newly uploaded 9W9H task through repair and final publication. It is not required for the Slurm workflow.\\
+Tutorial ZIP & Starting coordinates, chain FASTA, input and result checks, single-case launcher, and illustration. It is not an installer and contains no precomputed final model.\\
+\bottomrule\end{tabularx}
+
+\textbf{Before proceeding:} confirm that your site can provision an isolated rescue-v1 job directory for 9W9H. Without that deployment you can prepare and verify the inputs, but cannot complete the repair by following a web upload or Git clone alone.
+
+\clearpage
+\section{Prepare the 9W9H inputs}
+Extract the tutorial ZIP. Run the following from its top-level directory. The helper downloads the full map and the two independent half maps from EMDB, decompresses them and checks their SHA-256 hashes against the original case records. Allow at least 1~GB for the local inputs, in addition to the compute site's working storage.
+\begin{lstlisting}
+python tools/case9w9h.py inputs inputs --fetch
+\end{lstlisting}
+If downloads are restricted, obtain the maps through the \href{https://www.ebi.ac.uk/emdb/EMD-65777}{EMD-65777 entry}, decompress them into \path{inputs/}, and run the same command without \texttt{--fetch}. A file with a different checksum must be investigated, not silently substituted.
+
+\begin{tabularx}{\linewidth}{@{}L{66mm}Y@{}}
+\toprule\textbf{File in \texttt{inputs/}} & \textbf{Role}\\ \midrule
+\path{initial.pdb} & Canonically numbered initial coordinates: 429 modeled residues. Use for the existing-model upload and before/after comparison.\\
+\path{runtime_chain_sequences.fasta} & Chain-matched construct sequences used by the repair. Do not substitute a full-length protein sequence.\\
+\path{emd_65777.map} & Full experimental density.\\
+\path{emd_65777_half_map_1.map}\newline\path{emd_65777_half_map_2.map} & Independent half maps from the same reconstruction. The display map from an archived viewer is not an alternative.\\
+\path{initializer.cif} & Additional site-preparation file: the original ModelAngelo endpoint from which preflight generates the canonical PDB. This is not a second starting model or a reference structure.\\
+\bottomrule\end{tabularx}
+
+\subsection{Hand the inputs to your compute site}
+Make the extracted tutorial and verified inputs accessible on the site's shared filesystem. Ask the operator to stage the original initializer, maps, construct records and matching preflight assets into a \emph{new} job root (Section~3). The historical preparation placed AFDB priors on two supported chains; do not substitute the deposited structure or invent a prior for an unsupported chain.
+
+\subsection{Optional: enter the same case in the web form}
+Select \textbf{Repair an existing model}, enter \texttt{9W9H} and resolution \texttt{2.83}, and attach the first five files above. Select \textbf{Save task} and keep the identifier in \textbf{My tasks}. The diagnostic worker can return half-map checks and input Phenix/MapQ results. In this version it stops there. This web task ID is \emph{not} the Slurm repair job ID; do not wait for a final download from this upload.
+
+\clearpage
+\section{Submit a new, single-case repair}
+\subsection{Administrator handoff}
+Provide the user with three absolute paths: the extracted tutorial directory, the scientific Python interpreter, and a newly provisioned rescue-v1 run root. The root must contain the site-matched \path{cpu_batch18.py}, phase scripts, model weights, configuration and source locks, case and submission manifests, and input/initializer readiness records. The readiness records must be generated by the site's intake procedure and refer to the supplied initializer and original maps. Do not copy old completion records or rewrite checksums to make a check pass.
+
+The phase scripts and their validated dependencies must resolve to the \emph{new} working directory for writable outputs. Preflight needs the construct/entity records, chain mapping and configured AFDB resources. No new ModelAngelo build is needed with the supplied initializer. Provide an approved CPU partition, account and time allocation. This launcher targets the historical Linux/Slurm driver, not arbitrary installations of the Python package.
+
+\subsection{Submit from the cluster login shell}
+In the following Bash commands, replace each value in angle brackets with the value supplied by your operator. Use a fresh job root without previous phase receipts or repair outputs. The launcher selects only 9W9H; it does not submit the original cohort.
+\begin{lstlisting}
+export TUTORIAL_DIR='<absolute path to extracted tutorial>'
+export RUN_ROOT='<absolute path to new 9W9H run root>'
+export CF_PYTHON='<absolute path to scientific Python>'
+cd "$RUN_ROOT"
+job=$(sbatch --parsable --export=ALL --cpus-per-task=32 \
+  --mem=128G --account='<account>' --partition='<CPU partition>' \
+  --time='<site-approved time>' --output='9W9H-%j.log' \
+  "$TUTORIAL_DIR/tools/run_9w9h.sbatch")
+echo "$job"
+squeue -j "$job"
+\end{lstlisting}
+The launcher calls the installed driver in this order: \texttt{initial\_qc}, \texttt{stage1}, \texttt{connectivity\_rescue}, \texttt{stage23}, \texttt{rescue\_final}. It verifies the five prepared inputs before coordinate repair. The last group evaluates proposed rescue edits, composes the retained model and runs final QC. It stops on a failed phase or a QC hold; do not clear the job directory to retry.
+
+\textbf{Check progress.} Read \path{9W9H-<job ID>.log} and the JSON files under \path{case_status/9W9H/}. Each records the stage, exit status and, if held, its reason. When a job leaves the queue, use \texttt{sacct -j} with its ID and inspect the receipts. Leaving the queue is not evidence of successful repair.
+
+\textbf{Verification scope.} The input and result checks were tested on the completed manuscript run. The single-case launcher calls the same stage driver but has not yet been validated in a new end-to-end run on a clean deployment.
+
+\clearpage
+\section{Review QC and download your own final model}
+On the compute site, run the read-only check below. It requires all five stage groups to have completed, including the final QC phase. It verifies the composed coordinate file against its checksum ledger and confirms that the Q-score and clashscore records identify that specific model.
+\begin{lstlisting}
+"$CF_PYTHON" "$TUTORIAL_DIR/tools/case9w9h.py" result "$RUN_ROOT"
+\end{lstlisting}
+The launcher writes \path{9W9H-postQC.zip} in your job root only after these checks. A hold, missing metric file, or mismatched final model blocks collection. If the run completed but packaging was interrupted, repeat the check with \path{--zip NEW_NAME.zip}; the helper refuses to overwrite an existing archive.
+
+\subsection{Download and verify}
+From a terminal on \emph{your own computer}, use your site's SSH hostname and the actual run-root path. The new directory keeps the result separate from the inputs and any historical examples. The verification command is for Linux or WSL.
+\begin{lstlisting}
+scp <user>@<cluster>:<absolute-run-root>/9W9H-postQC.zip .
+unzip 9W9H-postQC.zip -d 9W9H-result
+cd 9W9H-result
+sha256sum -c SHA256SUMS
+\end{lstlisting}
+\begin{tabularx}{\linewidth}{@{}L{48mm}Y@{}}
+\toprule\textbf{Downloaded file} & \textbf{What to inspect}\\ \midrule
+\path{final.cif} & Your new post-QC coordinates, copied from \path{final/CryoForge_postQC_rescue_v1.cif} under this run's unresolved-rescue directory.\\
+\path{receipts/} & Execution history for all five groups. A completed group means the stage ran, not that every proposed edit was accepted.\\
+\path{qc/qscore/} & Final map-fit summary and per-residue values. Check the target and its neighbors, rather than interpreting only the overall mean.\\
+\path{qc/residue_geometry/} & Clashscore, Ramachandran and rotamer validation records. Geometry and density answer different questions.\\
+\path{qc/halfmap_proxy/}, \path{qc/phenix/} & Half-map support diagnostics and the Phenix validation log. The half-map diagnostic is not FSC-Q or independent proof of repair.\\
+\bottomrule\end{tabularx}
+
+\textbf{If no ZIP appears:} inspect the first non-completed stage receipt before contacting the operator. Retain the job ID, log and original inputs. Do not rename an intermediate CIF as a final model or download the archived website example in its place.
+
+\clearpage
+\section{Inspect the KIF3B--KAP3 interface}
+Open \path{inputs/initial.pdb}, the newly downloaded \path{9W9H-result/final.cif}, and the original full map in ChimeraX or Coot. Use the same map contour, viewing direction and scale for both models. First ask whether the peptide connection is plausible; then check whether the edited backbone and neighboring atoms follow the density.
+
+\begin{tabularx}{\linewidth}{@{}L{46mm}YY@{}}
+\toprule & \textbf{Carbonyl C} & \textbf{Amide N}\\ \midrule
+Manuscript numbering & KIF3B Gly634 & KIF3B Tyr635\\
+Runtime coordinates & Chain B, Gly160, C & Chain B, Tyr161, N\\
+\bottomrule\end{tabularx}
+
+\subsection{Measure the same linkage in each model}
+In a new ChimeraX session, open the initial coordinates first and final coordinates second. With those models numbered \texttt{\#1} and \texttt{\#2}, run:
+\begin{lstlisting}
+distance #1/B:160@C #1/B:161@N
+distance #2/B:160@C #2/B:161@N
+\end{lstlisting}
+Each command measures two atoms \emph{within} a model. In Coot, use the distance tool to pick those same atoms. Do not measure a C$\alpha$--C$\alpha$ distance or the displacement between models.
+
+\begin{center}
+\makebox[.44\linewidth]{\textbf{Initial}}\makebox[.44\linewidth]{\textbf{Post-QC}}\\
+\includegraphics[width=.90\linewidth]{figures/kif3b_linkage.png}
+\end{center}
+{\small\textbf{Manuscript Fig.~6B, local views.} Orange and teal show the initial and post-QC target segments in the same density. The illustration is from the paper, not a rendering of your new job.}
+
+\textbf{Manuscript comparison.} The archived models gave C--N distances of 2.93 and 1.33~\AA{}, respectively. Backbone RMSD to the deposited structure decreased from 1.63 to 0.83~\AA{} in a separate post hoc analysis. Use these values for comparison, not as acceptance thresholds. If your result differs, retain it and check input hashes, backend versions, QC decisions and residue numbering. Neither distance demonstrates a change in binding affinity.
+\end{document}

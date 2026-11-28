@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+from collections import defaultdict
+from pathlib import Path
+
+import mrcfile
+import numpy as np
+import gemmi
+
+
+def parse_atoms(path: Path) -> dict[tuple[str, int, str], list[tuple[float, float, float]]]:
+    residues: dict[tuple[str, int, str], list[tuple[float, float, float]]] = defaultdict(list)
+    structure = gemmi.read_structure(str(path))
+    if not len(structure):
+        return residues
+    for chain in structure[0]:
+        chain_id = chain.name.strip() or "_"
+        for residue in chain:
+            if getattr(residue.seqid, "num", None) is None:
+                continue
+            residue_index = int(residue.seqid.num)
+            for atom in residue:
+                if atom.element.name.upper() == "H":
+                    continue
+                residues[(chain_id, residue_index, residue.name)].append(
+                    (float(atom.pos.x), float(atom.pos.y), float(atom.pos.z))
+                )
+    return residues
+
+
+def read_map(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
+    with mrcfile.open(path, permissive=True) as handle:
+        data = np.asarray(handle.data, dtype=np.float32)
+        voxel = np.array(
+            [float(handle.voxel_size.x), float(handle.voxel_size.y), float(handle.voxel_size.z)],
+            dtype=np.float64,
+        )
+        start = np.array(
+            [int(handle.header.nxstart), int(handle.header.nystart), int(handle.header.nzstart)],
+            dtype=np.float64,
+        )
+        origin = np.array(
+            [float(handle.header.origin.x), float(handle.header.origin.y), float(handle.header.origin.z)],
+            dtype=np.float64,
+        )
+        mean = float(np.mean(data))
+        std = float(np.std(data))
+    return data, voxel, start, origin, mean, max(std, 1e-12)
+
+
+def trilinear(
+    data: np.ndarray,
+    xyz: tuple[float, float, float],
+    voxel: np.ndarray,
+    start: np.ndarray,
+    origin: np.ndarray,
+) -> float | None:
+    fractional_xyz = (np.asarray(xyz, dtype=np.float64) - origin) / voxel - start
+    x, y, z = fractional_xyz
+    x0, y0, z0 = int(np.floor(x)), int(np.floor(y)), int(np.floor(z))
+    if x0 < 0 or y0 < 0 or z0 < 0 or x0 + 1 >= data.shape[2] or y0 + 1 >= data.shape[1] or z0 + 1 >= data.shape[0]:
+        return None
+    dx, dy, dz = x - x0, y - y0, z - z0
+    block = data[z0 : z0 + 2, y0 : y0 + 2, x0 : x0 + 2]
+    weights = np.array(
+        [
+            (1 - dz) * (1 - dy) * (1 - dx),
+            (1 - dz) * (1 - dy) * dx,
+            (1 - dz) * dy * (1 - dx),
+            (1 - dz) * dy * dx,
+            dz * (1 - dy) * (1 - dx),
+            dz * (1 - dy) * dx,
+            dz * dy * (1 - dx),
+            dz * dy * dx,
+        ],
+        dtype=np.float64,
+    )
+    return float(np.dot(block.reshape(-1), weights))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Compute a residue-level full/half-map density support proxy.")
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--full-map", type=Path, required=True)
+    parser.add_argument("--half-map-1", type=Path, required=True)
+    parser.add_argument("--half-map-2", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    args = parser.parse_args()
+
+    atoms = parse_atoms(args.model)
+    maps = [read_map(path) for path in (args.full_map, args.half_map_1, args.half_map_2)]
+    reference_shape = maps[0][0].shape
+    for data, voxel, start, origin, _, _ in maps[1:]:
+        if data.shape != reference_shape:
+            raise ValueError(f"Map-grid shape mismatch: {reference_shape} vs {data.shape}")
+        if not np.allclose(voxel, maps[0][1]) or not np.allclose(start, maps[0][2]) or not np.allclose(origin, maps[0][3]):
+            raise ValueError("Map-grid voxel/start/origin mismatch")
+
+    rows: list[dict[str, object]] = []
+    atom_total = 0
+    atom_in_grid = 0
+    for (chain, residue_index, residue_name), xyzs in sorted(atoms.items()):
+        sampled: list[list[float]] = [[], [], []]
+        for xyz in xyzs:
+            atom_total += 1
+            values = [trilinear(data, xyz, voxel, start, origin) for data, voxel, start, origin, _, _ in maps]
+            if any(value is None for value in values):
+                continue
+            atom_in_grid += 1
+            for idx, value in enumerate(values):
+                sampled[idx].append(float(value))
+        if not sampled[0]:
+            continue
+        z = [
+            (np.asarray(values, dtype=np.float64) - maps[idx][4]) / maps[idx][5]
+            for idx, values in enumerate(sampled)
+        ]
+        repeatable = (z[1] >= 0.5) & (z[2] >= 0.5)
+        full_supported = z[0] >= 0.5
+        if len(z[1]) >= 4 and float(np.std(z[1])) > 1e-8 and float(np.std(z[2])) > 1e-8:
+            consistency = float(np.corrcoef(z[1], z[2])[0, 1])
+        else:
+            consistency = 1.0 - float(
+                np.mean(np.abs(z[1] - z[2]) / (np.abs(z[1]) + np.abs(z[2]) + 1e-6))
+            )
+        repeatable_fraction = float(np.mean(repeatable))
+        min_half_mean_z = float(min(np.mean(z[1]), np.mean(z[2])))
+        if repeatable_fraction >= 0.60 and min_half_mean_z >= 0.50:
+            support_class = "halfmap_supported"
+        elif repeatable_fraction >= 0.30 and min_half_mean_z >= 0.0:
+            support_class = "halfmap_partial"
+        else:
+            support_class = "halfmap_unsupported"
+        rows.append(
+            {
+                "chain_id": chain,
+                "residue_index": residue_index,
+                "residue_name": residue_name,
+                "atom_count": len(sampled[0]),
+                "full_mean_z": float(np.mean(z[0])),
+                "half1_mean_z": float(np.mean(z[1])),
+                "half2_mean_z": float(np.mean(z[2])),
+                "min_half_mean_z": min_half_mean_z,
+                "full_supported_atom_fraction": float(np.mean(full_supported)),
+                "repeatable_halfmap_atom_fraction": repeatable_fraction,
+                "halfmap_atom_density_correlation": consistency,
+                "halfmap_support_class": support_class,
+            }
+        )
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    table_path = args.output_dir / "residue_halfmap_density_proxy.tsv"
+    if not rows:
+        raise RuntimeError(f"No model atoms could be sampled from {args.model}")
+    with table_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]), delimiter="\t")
+        writer.writeheader()
+        writer.writerows(rows)
+    counts = {name: sum(row["halfmap_support_class"] == name for row in rows) for name in (
+        "halfmap_supported",
+        "halfmap_partial",
+        "halfmap_unsupported",
+    )}
+    summary = {
+        "status": "completed",
+        "metric_name": "residue_halfmap_density_proxy",
+        "metric_is_fscq": False,
+        "purpose": "fallback full/half-map repeatability evidence when FSC-Q is technically unusable",
+        "model": str(args.model),
+        "full_map": str(args.full_map),
+        "half_map_1": str(args.half_map_1),
+        "half_map_2": str(args.half_map_2),
+        "map_shape": list(reference_shape),
+        "map_start_xyz": [int(v) for v in maps[0][2]],
+        "residue_count": len(rows),
+        "atom_total": atom_total,
+        "atom_in_grid": atom_in_grid,
+        "support_class_counts": counts,
+        "thresholds": {
+            "atom_density_z": 0.5,
+            "supported_repeatable_fraction": 0.60,
+            "supported_min_half_mean_z": 0.50,
+            "partial_repeatable_fraction": 0.30,
+            "partial_min_half_mean_z": 0.0,
+        },
+    }
+    (args.output_dir / "residue_halfmap_density_proxy.summary.json").write_text(
+        json.dumps(summary, indent=2), encoding="utf-8"
+    )
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

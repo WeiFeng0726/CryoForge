@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import re
+import subprocess
+from collections import Counter
+from pathlib import Path
+from typing import Mapping
+
+
+STATE_COLUMNS = [
+    "sample_id",
+    "init_mode",
+    "sample_dir",
+    "mode_result_dir",
+    "current_model_path",
+    "current_model_source",
+    "last_round_index",
+    "accepted_action_count",
+    "continued_action_count",
+    "rollback_action_count",
+    "stop_region_count",
+    "last_action_name",
+    "last_region_id",
+    "last_decision_label",
+    "last_outcome_label",
+    "active_flag",
+    "notes",
+]
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Materialize and submit Stage2/3 exhaustive candidate actions from Stage1 repaired models. "
+            "Rows are independent action candidates; sample state is initialized from each row's current_model_path."
+        )
+    )
+    parser.add_argument("--panel-tsv", required=True)
+    parser.add_argument("--source-workspace-root", required=True)
+    parser.add_argument("--batch-root", required=True)
+    parser.add_argument("--round-index", type=int, required=True)
+    parser.add_argument("--job-prefix", required=True)
+    parser.add_argument("--suite-root", default="@TOOLS_HOME@/map_agent_next_round_current/map_agent_suite")
+    parser.add_argument("--python-bin", default="@TOOLS_HOME@/.conda/envs/mapagent/bin/python")
+    parser.add_argument("--partition", default="cpu")
+    parser.add_argument("--qos", default="cpu96")
+    parser.add_argument("--cpus", type=int, default=2)
+    parser.add_argument("--mem-gb", type=int, default=12)
+    parser.add_argument("--time-hours", type=int, default=12)
+    parser.add_argument("--rows-per-task", type=int, default=5)
+    parser.add_argument("--array-concurrency", type=int, default=120)
+    parser.add_argument("--action-timeout-seconds", type=int, default=2400)
+    parser.add_argument("--qc-timeout-seconds", type=int, default=3600)
+    parser.add_argument("--metric-timeout-seconds", type=int, default=2400)
+    parser.add_argument("--local-refine-macro-cycles", type=int, default=1)
+    parser.add_argument("--local-refine-flank-residues", type=int, default=2)
+    parser.add_argument("--max-local-window-residues", type=int, default=30)
+    parser.add_argument("--qc-policy-version", default="stage23_topk_exhaustive_20260607")
+    parser.add_argument("--qc-evidence-mode", choices=["benchmark", "deployable"], default="benchmark")
+    parser.add_argument("--limit-rows", type=int, default=0, help="Optional smoke limit before full submission.")
+    parser.add_argument("--submit", action="store_true")
+    return parser.parse_args()
+
+
+def read_tsv(path: Path) -> list[dict[str, str]]:
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        return [
+            {str(k).strip(): "" if v is None else str(v).strip() for k, v in row.items() if k is not None}
+            for row in csv.DictReader(handle, delimiter="\t")
+        ]
+
+
+def write_tsv(path: Path, rows: list[Mapping[str, object]], columns: list[str] | None = None) -> None:
+    rows = list(rows)
+    if columns is None:
+        columns = []
+        seen: set[str] = set()
+        for row in rows:
+            for column in row:
+                if column not in seen:
+                    columns.append(column)
+                    seen.add(column)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({column: row.get(column, "") for column in columns})
+
+
+def write_json(path: Path, payload: Mapping[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def key2(row: Mapping[str, object]) -> tuple[str, str]:
+    return str(row.get("sample_id", "")), str(row.get("init_mode", ""))
+
+
+def key3(row: Mapping[str, object]) -> tuple[str, str, str]:
+    return str(row.get("sample_id", "")), str(row.get("init_mode", "")), str(row.get("region_id", ""))
+
+
+def key4(row: Mapping[str, object]) -> tuple[str, str, str, str]:
+    return (
+        str(row.get("sample_id", "")),
+        str(row.get("init_mode", "")),
+        str(row.get("region_id", "")),
+        str(row.get("action_name", "")),
+    )
+
+
+def infer_sample_dir_from_map(row: Mapping[str, object]) -> str:
+    full_map_path = str(row.get("full_map_path", "") or "").strip()
+    if not full_map_path:
+        return ""
+    path = Path(full_map_path)
+    # Typical layout is <sample_dir>/emdb/<map>.map.gz.
+    if path.parent.name == "emdb":
+        return str(path.parent.parent)
+    return str(path.parent)
+
+
+def normalize_stage0_manifest_row(row: Mapping[str, object]) -> dict[str, object]:
+    normalized = dict(row)
+    if not normalized.get("gold_model_path"):
+        normalized["gold_model_path"] = normalized.get("gold_model_path_offline_benchmark_only", "")
+    if not normalized.get("sample_dir"):
+        normalized["sample_dir"] = infer_sample_dir_from_map(normalized)
+    if not normalized.get("selected_result_dir_name"):
+        normalized["selected_result_dir_name"] = normalized.get("init_mode", "")
+    if not normalized.get("mode_result_dir") and normalized.get("sample_dir"):
+        normalized["mode_result_dir"] = str(Path(str(normalized["sample_dir"])) / "results" / str(normalized.get("init_mode", "")))
+    normalized.setdefault("strict_complete_sample_mode", "true")
+    normalized.setdefault("repair_test_ready_sample_mode", "true")
+    return normalized
+
+
+def safe_token(value: object) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value or ""))[:140]
+
+
+def ensure_loop_tables(workspace_root: Path) -> dict[str, Path]:
+    repair_loop = workspace_root / "repair_loop"
+    repair_loop.mkdir(parents=True, exist_ok=True)
+    paths = {
+        "repair_loop": repair_loop,
+        "rounds": repair_loop / "rounds",
+        "attempts": repair_loop / "action_attempts.tsv",
+        "outcomes": repair_loop / "action_outcomes.tsv",
+        "state": repair_loop / "sample_mode_state.tsv",
+    }
+    paths["rounds"].mkdir(parents=True, exist_ok=True)
+    if not paths["attempts"].exists():
+        write_tsv(paths["attempts"], [], ["attempt_id"])
+    if not paths["outcomes"].exists():
+        write_tsv(paths["outcomes"], [], ["attempt_id"])
+    if not paths["state"].exists():
+        write_tsv(paths["state"], [], STATE_COLUMNS)
+    return paths
+
+
+def load_source_tables(source_workspace_root: Path) -> dict[str, list[dict[str, str]]]:
+    quality = source_workspace_root / "standardized_quality_results"
+    if not quality.exists() and (source_workspace_root / "stage0_sample_modes.tsv").exists():
+        manifest = [normalize_stage0_manifest_row(row) for row in read_tsv(source_workspace_root / "stage0_sample_modes.tsv")]
+        return {
+            "manifest": manifest,
+            "sample_metrics": [dict(row) for row in manifest],
+            "region_candidates": [],
+            "region_actions": [],
+        }
+    return {
+        "manifest": read_tsv(quality / "sample_mode_manifest.tsv"),
+        "sample_metrics": read_tsv(quality / "sample_metrics.tsv"),
+        "region_candidates": read_tsv(quality / "region_candidates.tsv"),
+        "region_actions": read_tsv(quality / "region_action_candidates.tsv"),
+    }
+
+
+def first_current_model(rows: list[Mapping[str, object]]) -> str:
+    for row in rows:
+        value = str(row.get("current_model_path", "") or "").strip()
+        if value and Path(value).exists():
+            return str(Path(value).resolve())
+    return ""
+
+
+def materialize(args: argparse.Namespace) -> dict[str, object]:
+    panel_path = Path(args.panel_tsv).resolve()
+    panel_rows = read_tsv(panel_path)
+    if args.limit_rows > 0:
+        panel_rows = panel_rows[: int(args.limit_rows)]
+    if not panel_rows:
+        raise SystemExit("empty_panel")
+
+    source_workspace_root = Path(args.source_workspace_root).resolve()
+    batch_root = Path(args.batch_root).resolve()
+    workspace_root = batch_root / "workspace"
+    quality_dir = workspace_root / "standardized_quality_results"
+    round_dir = workspace_root / "repair_loop" / "rounds" / f"round_{int(args.round_index):03d}"
+    logs_dir = batch_root / "logs"
+    outputs_dir = batch_root / "action_outputs"
+    quality_dir.mkdir(parents=True, exist_ok=True)
+    round_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    ensure_loop_tables(workspace_root)
+
+    tables = load_source_tables(source_workspace_root)
+    manifest_lookup = {key2(row): row for row in tables["manifest"]}
+    sample_metrics_lookup = {key2(row): row for row in tables["sample_metrics"]}
+    region_lookup = {key3(row): row for row in tables["region_candidates"]}
+    action_lookup = {key4(row): row for row in tables["region_actions"]}
+
+    rows_by_mode: dict[tuple[str, str], list[dict[str, str]]] = {}
+    for row in panel_rows:
+        rows_by_mode.setdefault(key2(row), []).append(row)
+
+    manifest_rows: list[dict[str, object]] = []
+    sample_metric_rows: list[dict[str, object]] = []
+    state_rows: list[dict[str, object]] = []
+    for mode_key, rows in sorted(rows_by_mode.items()):
+        if mode_key not in manifest_lookup:
+            raise SystemExit(f"missing_manifest:{mode_key}")
+        manifest = dict(manifest_lookup[mode_key])
+        current_model = first_current_model(rows)
+        if not current_model:
+            raise SystemExit(f"missing_current_model_path:{mode_key}")
+        original_init = manifest.get("init_model_path", "")
+        manifest["original_manifest_init_model_path"] = original_init
+        manifest["stage1_repaired_model_path"] = current_model
+        # Make the repaired model the manifest fallback as well as the explicit state.
+        manifest["init_model_path"] = current_model
+        manifest["sample_dir"] = str(workspace_root / "sample_modes" / mode_key[0] / mode_key[1])
+        manifest["mode_result_dir"] = str(Path(manifest["sample_dir"]) / "results" / mode_key[1])
+        manifest["notes"] = ";".join(
+            part
+            for part in [
+                str(manifest.get("notes", "") or "").strip(),
+                "stage23_exhaustive_from_stage1_repaired_model",
+                f"source_panel:{panel_path.name}",
+            ]
+            if part
+        )
+        manifest_rows.append(manifest)
+        if mode_key in sample_metrics_lookup:
+            sample_metric_rows.append(dict(sample_metrics_lookup[mode_key]))
+        state_rows.append(
+            {
+                "sample_id": mode_key[0],
+                "init_mode": mode_key[1],
+                "sample_dir": manifest["sample_dir"],
+                "mode_result_dir": manifest["mode_result_dir"],
+                "current_model_path": current_model,
+                "current_model_source": "stage1_allgap_repaired_model",
+                "last_round_index": 1,
+                "accepted_action_count": 0,
+                "continued_action_count": 0,
+                "rollback_action_count": 0,
+                "stop_region_count": 0,
+                "last_action_name": "",
+                "last_region_id": "",
+                "last_decision_label": "",
+                "last_outcome_label": "",
+                "active_flag": "true",
+                "notes": "stage23_exhaustive_independent_candidates",
+            }
+        )
+
+    region_rows = [dict(row) for row in tables["region_candidates"] if key2(row) in rows_by_mode]
+    region_keys = {key3(row) for row in region_rows}
+    for row in panel_rows:
+        if key3(row) not in region_keys:
+            region_rows.append(dict(row))
+            region_keys.add(key3(row))
+
+    action_rows = [dict(row) for row in tables["region_actions"] if key2(row) in rows_by_mode]
+    action_keys = {key4(row) for row in action_rows}
+    for row in panel_rows:
+        if key4(row) not in action_keys:
+            action_rows.append(dict(row))
+            action_keys.add(key4(row))
+
+    write_tsv(quality_dir / "sample_mode_manifest.tsv", manifest_rows)
+    write_tsv(quality_dir / "sample_metrics.tsv", sample_metric_rows)
+    write_tsv(quality_dir / "region_candidates.tsv", region_rows)
+    write_tsv(quality_dir / "region_action_candidates.tsv", action_rows)
+    write_tsv(workspace_root / "repair_loop" / "sample_mode_state.tsv", state_rows, STATE_COLUMNS)
+
+    selected_rows: list[dict[str, object]] = []
+    sorted_panel = sorted(
+        panel_rows,
+        key=lambda row: (
+            row.get("stage_id", ""),
+            row.get("sample_id", ""),
+            row.get("init_mode", ""),
+            row.get("region_id", ""),
+            row.get("candidate_rank", ""),
+            row.get("action_name", ""),
+        ),
+    )
+    for index, row in enumerate(sorted_panel, start=1):
+        merged: dict[str, object] = dict(action_lookup.get(key4(row), {}))
+        merged.update(row)
+        merged["action_output_dir"] = str(
+            outputs_dir
+            / (
+                f"{index:06d}__{safe_token(row.get('sample_id'))}__{safe_token(row.get('init_mode'))}"
+                f"__{safe_token(row.get('region_id'))}__{safe_token(row.get('action_name'))}"
+            )
+        )
+        merged["stage23_exhaustive_row_index"] = index
+        selected_rows.append(merged)
+    selected_actions_path = round_dir / "selected_actions.tsv"
+    write_tsv(selected_actions_path, selected_rows)
+
+    total_rows = len(selected_rows)
+    array_tasks = max(1, math.ceil(total_rows / max(1, int(args.rows_per_task))))
+    sbatch_path = batch_root / "run_exec_array.sbatch"
+    finalize_path = batch_root / "run_finalize.sbatch"
+    sbatch_path.write_text(exec_sbatch(args, workspace_root, selected_actions_path, logs_dir, total_rows, array_tasks), encoding="utf-8")
+    finalize_path.write_text(finalize_sbatch(args, workspace_root, selected_actions_path, logs_dir), encoding="utf-8")
+    sbatch_path.chmod(0o755)
+    finalize_path.chmod(0o755)
+
+    payload = {
+        "panel_tsv": str(panel_path),
+        "source_workspace_root": str(source_workspace_root),
+        "batch_root": str(batch_root),
+        "workspace_root": str(workspace_root),
+        "round_index": int(args.round_index),
+        "selected_actions_path": str(selected_actions_path),
+        "selected_count": total_rows,
+        "selected_sample_modes": len(rows_by_mode),
+        "selected_unique_samples": len({row.get("sample_id", "") for row in selected_rows}),
+        "stage_counts": dict(Counter(str(row.get("stage_id", "")) for row in selected_rows)),
+        "action_counts": dict(Counter(str(row.get("action_name", "")) for row in selected_rows)),
+        "subtype_counts": dict(Counter(str(row.get("level2_error_subtype", "")) for row in selected_rows)),
+        "candidate_eligibility_counts": dict(Counter(str(row.get("candidate_eligibility", "")) for row in selected_rows)),
+        "rows_per_task": int(args.rows_per_task),
+        "array_tasks": array_tasks,
+        "array_concurrency": int(args.array_concurrency),
+        "exec_script": str(sbatch_path),
+        "finalize_script": str(finalize_path),
+        "submitted": False,
+    }
+    write_json(batch_root / "materialization_summary.json", payload)
+    return payload
+
+
+def slurm_time(hours: int) -> str:
+    return f"{max(1, int(hours)):02d}:00:00"
+
+
+def exec_sbatch(
+    args: argparse.Namespace,
+    workspace_root: Path,
+    selected_actions_path: Path,
+    logs_dir: Path,
+    total_rows: int,
+    array_tasks: int,
+) -> str:
+    return f"""#!/bin/bash
+#SBATCH -J {args.job_prefix}
+#SBATCH -p {args.partition}
+#SBATCH --qos={args.qos}
+#SBATCH -c {int(args.cpus)}
+#SBATCH --mem={int(args.mem_gb)}G
+#SBATCH -t {slurm_time(args.time_hours)}
+#SBATCH -a 1-{array_tasks}%{max(1, int(args.array_concurrency))}
+#SBATCH -o {logs_dir}/exec_%A_%a.out
+#SBATCH -e {logs_dir}/exec_%A_%a.err
+set -euo pipefail
+source @TOOLS_HOME@/map_agent_next_round_current/env_next_round.sh >/dev/null
+ROWS_PER_TASK={max(1, int(args.rows_per_task))}
+TOTAL_ROWS={total_rows}
+START=$(( (SLURM_ARRAY_TASK_ID - 1) * ROWS_PER_TASK + 1 ))
+END=$(( START + ROWS_PER_TASK - 1 ))
+if [ "$END" -gt "$TOTAL_ROWS" ]; then END=$TOTAL_ROWS; fi
+for ROW_INDEX in $(seq "$START" "$END"); do
+  echo "[stage23_exec] $(date --iso-8601=seconds) row=${{ROW_INDEX}}/${{TOTAL_ROWS}} task=${{SLURM_ARRAY_TASK_ID}}"
+  set +e
+  {args.python_bin} {args.suite_root}/region_actions/execute_parallel_repair_task.py \\
+    --workspace-root {workspace_root} \\
+    --round-index {int(args.round_index)} \\
+    --row-index ${{ROW_INDEX}} \\
+    --selected-actions-path {selected_actions_path} \\
+    --python-bin {args.python_bin} \\
+    --action-script {args.suite_root}/region_actions/execute_region_action.py \\
+    --eval-script {args.suite_root}/evaluation/evaluate_initial_models.py \\
+    --tool-config {args.suite_root}/evaluation/external_metric_config.json \\
+    --quality-script {args.suite_root}/standardized_quality/run_standardized_quality_pipeline.py \\
+    --nproc {int(args.cpus)} \\
+    --action-timeout-seconds {int(args.action_timeout_seconds)} \\
+    --max-local-window-residues {int(args.max_local_window_residues)} \\
+    --local-refine-macro-cycles {int(args.local_refine_macro_cycles)} \\
+    --local-refine-flank-residues {int(args.local_refine_flank_residues)} \\
+    --local-rebuild-refine-macro-cycles 1 \\
+    --local-rebuild-final-refine-mode skip \\
+    --local-rebuild-seed-source current \\
+    --local-rebuild-probe-min-score 0.6 \\
+    --local-dock-timeout-seconds 1200 \\
+    --local-fragment-refine-timeout-seconds 1800 \\
+    --local-final-refine-timeout-seconds 1200 \\
+    --prior-replace-mode local \\
+    --prior-preflight-mode require \\
+    --prior-preflight-min-alignment-identity 0.35 \\
+    --prior-preflight-min-correspondence-confidence 0.6 \\
+    --prior-preflight-min-score 0.6 \\
+    --prior-preflight-max-window-residues 50 \\
+    --prior-preflight-max-map-size-gb 10.0 \\
+    --prior-preflight-max-model-atoms 8000 \\
+    --prior-placement-mode auto \\
+    --prior-anchored-max-rmsd 3.0 \\
+    --prior-anchored-short-window-max-rmsd 4.5 \\
+    --prior-anchored-min-common-atoms 6 \\
+    --prior-anchored-min-ca-atoms 3 \\
+    --qc-policy-version {args.qc_policy_version} \\
+    --qc-evidence-mode {args.qc_evidence_mode} \\
+    --qc-timeout-seconds {int(args.qc_timeout_seconds)} \\
+    --metric-timeout-seconds {int(args.metric_timeout_seconds)}
+  code=$?
+  set -e
+  if [ "$code" -ne 0 ]; then
+    echo "[stage23_exec] row=${{ROW_INDEX}} failed exit=${{code}}" >&2
+  fi
+done
+"""
+
+
+def finalize_sbatch(args: argparse.Namespace, workspace_root: Path, selected_actions_path: Path, logs_dir: Path) -> str:
+    return f"""#!/bin/bash
+#SBATCH -J {args.job_prefix}f
+#SBATCH -p {args.partition}
+#SBATCH --qos={args.qos}
+#SBATCH -c 2
+#SBATCH --mem=8G
+#SBATCH -t 04:00:00
+#SBATCH -o {logs_dir}/finalize_%j.out
+#SBATCH -e {logs_dir}/finalize_%j.err
+set -euo pipefail
+source @TOOLS_HOME@/map_agent_next_round_current/env_next_round.sh >/dev/null
+{args.python_bin} {args.suite_root}/region_actions/finalize_parallel_repair_round.py \\
+  --workspace-root {workspace_root} \\
+  --round-index {int(args.round_index)} \\
+  --selected-actions-path {selected_actions_path}
+"""
+
+
+def submit(payload: dict[str, object]) -> dict[str, object]:
+    exec_proc = subprocess.run(["sbatch", str(payload["exec_script"])], check=True, capture_output=True, text=True)
+    exec_stdout = exec_proc.stdout.strip()
+    exec_job_id = exec_stdout.split()[-1]
+    fin_proc = subprocess.run(
+        ["sbatch", f"--dependency=afterany:{exec_job_id}", str(payload["finalize_script"])],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    fin_stdout = fin_proc.stdout.strip()
+    payload = dict(payload)
+    payload.update(
+        {
+            "submitted": True,
+            "exec_job_id": exec_job_id,
+            "exec_submit_stdout": exec_stdout,
+            "finalize_job_id": fin_stdout.split()[-1],
+            "finalize_submit_stdout": fin_stdout,
+        }
+    )
+    write_json(Path(str(payload["batch_root"])) / "launch_summary.json", payload)
+    return payload
+
+
+def main() -> int:
+    args = parse_args()
+    payload = materialize(args)
+    if args.submit:
+        payload = submit(payload)
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

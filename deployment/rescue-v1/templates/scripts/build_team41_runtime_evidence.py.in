@@ -1,0 +1,976 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import re
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from statistics import mean
+from typing import Iterable, Mapping
+
+import gemmi
+
+
+STANDARD_SIDECHAIN_HEAVY_ATOMS = {
+    "ALA": {"CB"},
+    "ARG": {"CB", "CG", "CD", "NE", "CZ", "NH1", "NH2"},
+    "ASN": {"CB", "CG", "OD1", "ND2"},
+    "ASP": {"CB", "CG", "OD1", "OD2"},
+    "CYS": {"CB", "SG"},
+    "GLN": {"CB", "CG", "CD", "OE1", "NE2"},
+    "GLU": {"CB", "CG", "CD", "OE1", "OE2"},
+    "GLY": set(),
+    "HIS": {"CB", "CG", "ND1", "CD2", "CE1", "NE2"},
+    "ILE": {"CB", "CG1", "CG2", "CD1"},
+    "LEU": {"CB", "CG", "CD1", "CD2"},
+    "LYS": {"CB", "CG", "CD", "CE", "NZ"},
+    "MET": {"CB", "CG", "SD", "CE"},
+    "PHE": {"CB", "CG", "CD1", "CD2", "CE1", "CE2", "CZ"},
+    "PRO": {"CB", "CG", "CD"},
+    "SER": {"CB", "OG"},
+    "THR": {"CB", "OG1", "CG2"},
+    "TRP": {"CB", "CG", "CD1", "CD2", "NE1", "CE2", "CE3", "CZ2", "CZ3", "CH2"},
+    "TYR": {"CB", "CG", "CD1", "CD2", "CE1", "CE2", "CZ", "OH"},
+    "VAL": {"CB", "CG1", "CG2"},
+}
+
+AA1_TO_AA3 = {
+    "A": "ALA", "R": "ARG", "N": "ASN", "D": "ASP", "C": "CYS",
+    "Q": "GLN", "E": "GLU", "G": "GLY", "H": "HIS", "I": "ILE",
+    "L": "LEU", "K": "LYS", "M": "MET", "F": "PHE", "P": "PRO",
+    "S": "SER", "T": "THR", "W": "TRP", "Y": "TYR", "V": "VAL",
+}
+
+
+@dataclass
+class Residue:
+    chain_id: str
+    residue_index: int
+    residue_name: str
+    atoms: dict[str, tuple[float, float, float]] = field(default_factory=dict)
+
+
+def read_tsv(path: Path | None) -> list[dict[str, str]]:
+    if path is None or not path.exists():
+        return []
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        return [
+            {str(k): "" if v is None else str(v).strip() for k, v in row.items()}
+            for row in csv.DictReader(handle, delimiter="\t")
+        ]
+
+
+def write_tsv(path: Path, rows: Iterable[Mapping[str, object]], columns: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({column: row.get(column, "") for column in columns})
+
+
+def safe_float(value: object) -> float | None:
+    try:
+        result = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def parse_pdb(path: Path) -> dict[tuple[str, int], Residue]:
+    """Read residue coordinates from either PDB or mmCIF."""
+
+    residues: dict[tuple[str, int], Residue] = {}
+    structure = gemmi.read_structure(str(path))
+    for model in structure:
+        for chain in model:
+            chain_id = chain.name.strip() or "_"
+            for source_residue in chain:
+                residue_name = source_residue.name.strip().upper()
+                if residue_name not in STANDARD_SIDECHAIN_HEAVY_ATOMS:
+                    continue
+                residue_index = source_residue.seqid.num
+                if residue_index is None:
+                    continue
+                key = (chain_id, int(residue_index))
+                residue = residues.setdefault(
+                    key,
+                    Residue(chain_id, int(residue_index), residue_name),
+                )
+                for atom in source_residue:
+                    alternate = str(atom.altloc).strip().replace("\x00", "")
+                    if alternate not in {"", "A"}:
+                        continue
+                    residue.atoms[atom.name.strip()] = (
+                        float(atom.pos.x),
+                        float(atom.pos.y),
+                        float(atom.pos.z),
+                    )
+    return residues
+
+
+def parse_fasta(path: Path) -> dict[str, tuple[int, str]]:
+    sequences: dict[str, str] = {}
+    header = ""
+    chunks: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith(">"):
+            if header:
+                sequences[header] = "".join(chunks)
+            header = line[1:]
+            chunks = []
+        else:
+            chunks.append(line)
+    if header:
+        sequences[header] = "".join(chunks)
+    by_chain: dict[str, tuple[int, str]] = {}
+    for header, sequence in sequences.items():
+        token = next((part for part in header.split("|") if part.startswith("chain_")), "")
+        chain_id = token.removeprefix("chain_") or "A"
+        range_match = re.search(r"(?:residues?|range)_(-?\d+)_(-?\d+)", header)
+        start = int(range_match.group(1)) if range_match else 1
+        if range_match:
+            declared_end = int(range_match.group(2))
+            expected_length = declared_end - start + 1
+            if expected_length != len(sequence):
+                raise ValueError(
+                    f"FASTA range {start}-{declared_end} has length {expected_length}, "
+                    f"but sequence has length {len(sequence)}"
+                )
+        by_chain[chain_id] = (start, sequence)
+    return by_chain
+
+
+def score_lookup(rows: list[dict[str, str]], score_columns: tuple[str, ...]) -> dict[tuple[str, int], float]:
+    lookup: dict[tuple[str, int], float] = {}
+    for row in rows:
+        chain = row.get("chain_id", "")
+        residue_text = row.get("residue_index", row.get("resseq", ""))
+        try:
+            residue_index = int(float(residue_text))
+        except ValueError:
+            continue
+        value = next((safe_float(row.get(column, "")) for column in score_columns if safe_float(row.get(column, "")) is not None), None)
+        if value is not None:
+            lookup[(chain, residue_index)] = value
+    return lookup
+
+
+def halfmap_proxy_lookup(rows: list[dict[str, str]]) -> dict[tuple[str, int], dict[str, object]]:
+    lookup: dict[tuple[str, int], dict[str, object]] = {}
+    for row in rows:
+        chain = row.get("chain_id", "")
+        try:
+            residue_index = int(float(row.get("residue_index", "")))
+        except ValueError:
+            continue
+        lookup[(chain, residue_index)] = {
+            "support_class": row.get("halfmap_support_class", ""),
+            "repeatable_fraction": safe_float(row.get("repeatable_halfmap_atom_fraction", "")),
+            "min_half_mean_z": safe_float(row.get("min_half_mean_z", "")),
+            "correlation": safe_float(row.get("halfmap_atom_density_correlation", "")),
+        }
+    return lookup
+
+
+def distance(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
+    return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+
+def contiguous_ranges(values: list[int]) -> list[tuple[int, int]]:
+    if not values:
+        return []
+    values = sorted(set(values))
+    ranges: list[tuple[int, int]] = []
+    start = previous = values[0]
+    for value in values[1:]:
+        if value == previous + 1:
+            previous = value
+            continue
+        ranges.append((start, previous))
+        start = previous = value
+    ranges.append((start, previous))
+    return ranges
+
+
+def load_json(path: Path) -> dict[str, object]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def geometry_outlier_sets(
+    geometry_dir: Path | None,
+) -> tuple[dict[tuple[str, int], set[str]], dict[tuple[str, int], int], dict[str, object]]:
+    flags: dict[tuple[str, int], set[str]] = defaultdict(set)
+    clash_counts: dict[tuple[str, int], int] = defaultdict(int)
+    summary: dict[str, object] = {}
+    if geometry_dir is None or not geometry_dir.exists():
+        return flags, clash_counts, summary
+
+    for name, flag in (
+        ("ramalyze", "ramachandran_outlier"),
+        ("rotalyze", "rotamer_outlier"),
+        ("cbetadev", "cbeta_deviation"),
+    ):
+        path = geometry_dir / f"{name}.json"
+        if not path.exists():
+            continue
+        payload = load_json(path)
+        flat = payload.get("flat_results", [])
+        if isinstance(flat, list):
+            for row in flat:
+                if not isinstance(row, Mapping):
+                    continue
+                chain = str(row.get("chain_id", "")).strip()
+                try:
+                    residue_index = int(str(row.get("resseq", "")).strip())
+                except ValueError:
+                    continue
+                flags[(chain, residue_index)].add(flag)
+        summary[name] = payload.get("summary_results", {})
+
+    clash_path = geometry_dir / "clashscore.json"
+    if clash_path.exists():
+        payload = load_json(clash_path)
+        flat = payload.get("flat_results", [])
+        if isinstance(flat, list):
+            for row in flat:
+                if not isinstance(row, Mapping):
+                    continue
+                for prefix in ("", "target_"):
+                    chain = str(row.get(f"{prefix}chain_id", "")).strip()
+                    try:
+                        residue_index = int(str(row.get(f"{prefix}resseq", "")).strip())
+                    except ValueError:
+                        continue
+                    clash_counts[(chain, residue_index)] += 1
+        summary["clashscore"] = payload.get("summary_results", {})
+    return flags, clash_counts, summary
+
+
+def chunk_range(start: int, end: int, max_length: int = 5) -> list[tuple[int, int]]:
+    chunks: list[tuple[int, int]] = []
+    current = start
+    while current <= end:
+        chunk_end = min(end, current + max_length - 1)
+        chunks.append((current, chunk_end))
+        current = chunk_end + 1
+    return chunks
+
+
+def region_scores(
+    chain_id: str,
+    start: int,
+    end: int,
+    q_scores: Mapping[tuple[str, int], float],
+    fscq_scores: Mapping[tuple[str, int], float],
+    halfmap_proxy: Mapping[tuple[str, int], Mapping[str, object]],
+    *,
+    flank: int = 2,
+) -> dict[str, object]:
+    positions = list(range(start, end + 1))
+    q_values = [q_scores[(chain_id, value)] for value in positions if (chain_id, value) in q_scores]
+    f_values = [fscq_scores[(chain_id, value)] for value in positions if (chain_id, value) in fscq_scores]
+    anchor_positions = list(range(max(1, start - flank), start)) + list(range(end + 1, end + flank + 1))
+    anchor_q = [q_scores[(chain_id, value)] for value in anchor_positions if (chain_id, value) in q_scores]
+    anchor_f = [fscq_scores[(chain_id, value)] for value in anchor_positions if (chain_id, value) in fscq_scores]
+    halfmap_rows = [halfmap_proxy[(chain_id, value)] for value in positions if (chain_id, value) in halfmap_proxy]
+    anchor_halfmap_rows = [
+        halfmap_proxy[(chain_id, value)]
+        for value in anchor_positions
+        if (chain_id, value) in halfmap_proxy
+    ]
+
+    def support_fraction(rows: list[Mapping[str, object]], accepted: set[str]) -> float | str:
+        if not rows:
+            return ""
+        return sum(str(row.get("support_class", "")) in accepted for row in rows) / len(rows)
+
+    repeatable = [
+        value
+        for row in halfmap_rows
+        if (value := safe_float(row.get("repeatable_fraction"))) is not None
+    ]
+    anchor_repeatable = [
+        value
+        for row in anchor_halfmap_rows
+        if (value := safe_float(row.get("repeatable_fraction"))) is not None
+    ]
+    return {
+        "region_mean_q_score": mean(q_values) if q_values else "",
+        "region_min_q_score": min(q_values) if q_values else "",
+        "region_mean_fsc_q": mean(f_values) if f_values else "",
+        "region_min_fsc_q": min(f_values) if f_values else "",
+        "anchor_mean_q_score": mean(anchor_q) if anchor_q else "",
+        "anchor_mean_fsc_q": mean(anchor_f) if anchor_f else "",
+        "region_qscore_coverage": len(q_values) / len(positions) if positions else 0.0,
+        "region_fscq_coverage": len(f_values) / len(positions) if positions else 0.0,
+        "region_halfmap_proxy_coverage": len(halfmap_rows) / len(positions) if positions else 0.0,
+        "region_halfmap_supported_fraction": support_fraction(halfmap_rows, {"halfmap_supported"}),
+        "region_halfmap_supported_or_partial_fraction": support_fraction(
+            halfmap_rows, {"halfmap_supported", "halfmap_partial"}
+        ),
+        "region_halfmap_repeatable_fraction": mean(repeatable) if repeatable else "",
+        "anchor_halfmap_supported_fraction": support_fraction(anchor_halfmap_rows, {"halfmap_supported"}),
+        "anchor_halfmap_repeatable_fraction": mean(anchor_repeatable) if anchor_repeatable else "",
+    }
+
+
+def classify_map_support(
+    scores: Mapping[str, object],
+    *,
+    fscq_usable: bool,
+    halfmap_proxy_usable: bool,
+) -> tuple[str, str]:
+    q = safe_float(scores.get("region_mean_q_score"))
+    if q is None:
+        q = safe_float(scores.get("anchor_mean_q_score"))
+    if fscq_usable:
+        f = safe_float(scores.get("region_mean_fsc_q"))
+        if f is None:
+            f = safe_float(scores.get("anchor_mean_fsc_q"))
+        if q is None or f is None:
+            return "map_support_unknown", "qscore_plus_fscq"
+        if q >= 0.45 and f >= 0.25:
+            return "map_supported", "qscore_plus_fscq"
+        if q >= 0.35 and f >= 0.10:
+            return "map_support_partial", "qscore_plus_fscq"
+        return "full_and_half_map_unsupported", "qscore_plus_fscq"
+
+    if not halfmap_proxy_usable:
+        if q is None:
+            return "map_support_unknown", "qscore_only_halfmap_technical_unusable"
+        if q >= 0.60:
+            return "map_supported_full_only", "qscore_only_halfmap_technical_unusable"
+        if q >= 0.45:
+            return "map_support_partial", "qscore_only_halfmap_technical_unusable"
+        return "full_map_unsupported", "qscore_only_halfmap_technical_unusable"
+
+    supported = safe_float(scores.get("region_halfmap_supported_fraction"))
+    supported_or_partial = safe_float(scores.get("region_halfmap_supported_or_partial_fraction"))
+    if supported is None:
+        supported = safe_float(scores.get("anchor_halfmap_supported_fraction"))
+    if q is None or supported is None:
+        return "map_support_unknown", "qscore_plus_halfmap_proxy"
+    if q >= 0.45 and supported >= 0.50:
+        return "map_supported", "qscore_plus_halfmap_proxy"
+    if q >= 0.35 and supported_or_partial is not None and supported_or_partial >= 0.50:
+        return "map_support_partial", "qscore_plus_halfmap_proxy"
+    return "full_and_half_map_unsupported", "qscore_plus_halfmap_proxy"
+
+
+def add_region(
+    regions: list[dict[str, object]],
+    *,
+    sample_id: str,
+    chain_id: str,
+    start: int,
+    end: int,
+    stage_id: int,
+    level1: str,
+    level2: str,
+    phenotype: str,
+    reason: str,
+    q_scores: Mapping[tuple[str, int], float],
+    fscq_scores: Mapping[tuple[str, int], float],
+    halfmap_proxy: Mapping[tuple[str, int], Mapping[str, object]],
+    fscq_usable: bool,
+    halfmap_proxy_usable: bool,
+    gap_count: int = 0,
+    anchor_count: int = 0,
+    missing_sidechain_atom_count: int = 0,
+) -> None:
+    score_fields = region_scores(chain_id, start, end, q_scores, fscq_scores, halfmap_proxy)
+    map_support, evidence_source = classify_map_support(
+        score_fields,
+        fscq_usable=fscq_usable,
+        halfmap_proxy_usable=halfmap_proxy_usable,
+    )
+    length = end - start + 1
+    if phenotype == "terminal_missing_segment":
+        repairability = "NOT_REPAIRABLE_NO_UNIQUE_DENSITY_PATH"
+        actionability = "manual_review"
+        recommended = "KEEP_UNCERTAIN;ESCALATE_TO_EXPERT_REVIEW"
+        release_stage = 4
+    elif phenotype == "overbuilt_outside_sequence" and map_support in {
+        "full_and_half_map_unsupported",
+        "full_map_unsupported",
+    }:
+        repairability = "REPAIRABLE_SEQUENCE_SUPPORTED_TRIM"
+        actionability = "submit_ready"
+        recommended = "TRIM_UNSUPPORTED_RESIDUES"
+        release_stage = 1
+    elif phenotype == "overbuilt_outside_sequence":
+        repairability = "AUDIT_REQUIRED"
+        actionability = "route_preflight"
+        recommended = "KEEP_UNCERTAIN;SEQUENCE_SCOPE_AUDIT"
+        release_stage = 1
+    elif map_support in {"full_and_half_map_unsupported", "full_map_unsupported"}:
+        repairability = "NOT_REPAIRABLE_WEAK_DENSITY"
+        actionability = "stage4"
+        recommended = "KEEP_UNCERTAIN;ESCALATE_TO_EXPERT_REVIEW"
+        release_stage = 4
+    elif stage_id == 1 and gap_count and anchor_count == 2 and length <= 8:
+        repairability = "REPAIRABLE_MAP_SUPPORTED"
+        actionability = "submit_ready"
+        recommended = "GAPFILL_V2B_CONNECTIVITY_REPAIR;LOCAL_BACKBONE_STITCH"
+        release_stage = 1
+    elif stage_id == 2:
+        accepted_support = map_support in {"map_supported", "map_supported_full_only"}
+        repairability = (
+            "REPAIRABLE_MAP_SUPPORTED"
+            if map_support == "map_supported"
+            else ("REPAIRABLE_FULL_MAP_ONLY_LOW_CONFIDENCE" if accepted_support else "AUDIT_REQUIRED")
+        )
+        actionability = "submit_ready" if accepted_support else "route_preflight"
+        recommended = "COOT_LOCAL_RSR;TORSION_WINDOW_RSR;BACKBONE_GEOMETRY_CLEANUP"
+        release_stage = 2 if accepted_support else 4
+    elif stage_id == 3:
+        accepted_support = map_support in {"map_supported", "map_supported_full_only"}
+        repairability = (
+            "REPAIRABLE_MAP_SUPPORTED"
+            if map_support == "map_supported"
+            else ("REPAIRABLE_FULL_MAP_ONLY_LOW_CONFIDENCE" if accepted_support else "AUDIT_REQUIRED")
+        )
+        actionability = "submit_ready" if accepted_support else "route_preflight"
+        recommended = "SIDECHAIN_COMPLETE_FROM_SEQUENCE;CLASH_AWARE_ROTAMER_REPACK;SIDECHAIN_GEOMETRY_REGULARIZE"
+        release_stage = 3 if accepted_support else 4
+    else:
+        repairability = "AUDIT_REQUIRED"
+        actionability = "route_preflight"
+        recommended = "GAP_BOUNDARY_ANCHOR_SCAN;FRAGMENT_GRAPH_BUILD"
+        release_stage = stage_id
+    regions.append(
+        {
+            "sample_id": sample_id,
+            "init_mode": "with_sequence",
+            "region_id": f"RUNTIME_{len(regions) + 1:04d}",
+            "chain_id": chain_id,
+            "start_residue": start,
+            "end_residue": end,
+            "region_length": length,
+            "residue_count": length,
+            "repair_stage_id": stage_id,
+            "release_stage_id": release_stage,
+            "level1_error_class": level1,
+            "level2_error_subtype": level2,
+            "runtime_phenotype": phenotype,
+            "candidate_reason": reason,
+            "gap_count": gap_count,
+            "anchor_count": anchor_count,
+            "missing_sidechain_atom_count": missing_sidechain_atom_count,
+            "map_support_class": map_support,
+            "map_support_evidence_source": evidence_source,
+            "candidate_actionability": actionability,
+            "repairability_class": repairability,
+            "coordinate_repair_modelable_flag": str(actionability == "submit_ready").lower(),
+            "recommended_actions": recommended,
+            "runtime_gold_used": "false",
+            "runtime_human_model_used": "false",
+            **score_fields,
+        }
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build runtime-only Team41 ADH evidence and candidate regions.")
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--full-map", type=Path, required=True)
+    parser.add_argument("--half-map-1", type=Path, required=True)
+    parser.add_argument("--half-map-2", type=Path, required=True)
+    parser.add_argument("--fasta", type=Path, required=True)
+    parser.add_argument("--qscore-residues", type=Path)
+    parser.add_argument("--fscq-residues", type=Path)
+    parser.add_argument("--halfmap-proxy-residues", type=Path)
+    parser.add_argument(
+        "--halfmap-proxy-reliability",
+        choices=["auto", "ok", "technical_unusable", "missing"],
+        default="auto",
+    )
+    parser.add_argument("--qscore-summary", type=Path)
+    parser.add_argument("--fscq-summary", type=Path)
+    parser.add_argument("--af-model", type=Path)
+    parser.add_argument("--af-compatibility-regions", type=Path)
+    parser.add_argument(
+        "--fscq-reliability",
+        choices=["auto", "ok", "technical_unusable", "missing"],
+        default="auto",
+    )
+    parser.add_argument("--geometry-dir", type=Path)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--sample-id", default="EMDR2019_T0104_TEAM41_ADH_ASSUMED_PAIR")
+    parser.add_argument("--resolution", type=float, default=2.9)
+    args = parser.parse_args()
+
+    residues = parse_pdb(args.model)
+    sequences = parse_fasta(args.fasta)
+    q_rows = read_tsv(args.qscore_residues)
+    f_rows = read_tsv(args.fscq_residues)
+    halfmap_rows = (
+        []
+        if args.halfmap_proxy_reliability in {"technical_unusable", "missing"}
+        else read_tsv(args.halfmap_proxy_residues)
+    )
+    q_scores = score_lookup(q_rows, ("q_score", "mean_score"))
+    fscq_scores = score_lookup(f_rows, ("mean_score_normalized", "mean_score"))
+    halfmap_proxy = halfmap_proxy_lookup(halfmap_rows)
+    halfmap_proxy_usable = args.halfmap_proxy_reliability == "ok" or (
+        args.halfmap_proxy_reliability == "auto" and bool(halfmap_proxy)
+    )
+    fscq_usable = args.fscq_reliability == "ok" or (
+        args.fscq_reliability == "auto" and bool(fscq_scores)
+    )
+    geometry_flags, clash_counts, geometry_summary = geometry_outlier_sets(args.geometry_dir)
+    regions: list[dict[str, object]] = []
+    residue_rows: list[dict[str, object]] = []
+
+    for chain_id, (sequence_start, sequence) in sequences.items():
+        sequence_end = sequence_start + len(sequence) - 1
+        modeled = sorted(index for chain, index in residues if chain == chain_id)
+        modeled_set = set(modeled)
+        outside_sequence = [
+            index
+            for index in modeled
+            if index < sequence_start or index > sequence_end
+        ]
+        for start, end in contiguous_ranges(outside_sequence):
+            add_region(
+                regions,
+                sample_id=args.sample_id,
+                chain_id=chain_id,
+                start=start,
+                end=end,
+                stage_id=1,
+                level1="UNSUPPORTED_OR_DATA_LIMITED_REGION",
+                level2="overbuilt_unsupported_segment",
+                phenotype="overbuilt_outside_sequence",
+                reason=(
+                    f"modeled residues {start}-{end} fall outside the declared "
+                    f"sequence range {sequence_start}-{sequence_end}"
+                ),
+                q_scores=q_scores,
+                fscq_scores=fscq_scores,
+                halfmap_proxy=halfmap_proxy,
+                fscq_usable=fscq_usable,
+                halfmap_proxy_usable=halfmap_proxy_usable,
+            )
+        missing = [
+            index
+            for index in range(sequence_start, sequence_end + 1)
+            if index not in modeled_set
+        ]
+        for start, end in contiguous_ranges(missing):
+            left_anchor = start > sequence_start and start - 1 in modeled_set
+            right_anchor = end < sequence_end and end + 1 in modeled_set
+            anchor_count = int(left_anchor) + int(right_anchor)
+            terminal = start == sequence_start or end == sequence_end
+            add_region(
+                regions,
+                sample_id=args.sample_id,
+                chain_id=chain_id,
+                start=start,
+                end=end,
+                stage_id=1,
+                level1="MISSING_OR_UNBUILT_FRAGMENT",
+                level2="missing_fragment_like" if terminal else "short_gap_missing_fragment_like",
+                phenotype="terminal_missing_segment" if terminal else "internal_missing_gap",
+                reason=(
+                    "sequence-supported terminal residues absent from AUTO; one-anchor extension has no unique automatic path"
+                    if terminal
+                    else "sequence-supported internal numbering gap between modeled anchors"
+                ),
+                q_scores=q_scores,
+                fscq_scores=fscq_scores,
+                halfmap_proxy=halfmap_proxy,
+                fscq_usable=fscq_usable,
+                halfmap_proxy_usable=halfmap_proxy_usable,
+                gap_count=1,
+                anchor_count=anchor_count,
+            )
+
+        for index in modeled:
+            residue = residues[(chain_id, index)]
+            expected_backbone = {"N", "CA", "C", "O"}
+            missing_backbone = sorted(expected_backbone - set(residue.atoms))
+            expected_sidechain = STANDARD_SIDECHAIN_HEAVY_ATOMS.get(residue.residue_name, set())
+            missing_sidechain = sorted(expected_sidechain - set(residue.atoms))
+            q_value = q_scores.get((chain_id, index))
+            f_value = fscq_scores.get((chain_id, index))
+            residue_rows.append(
+                {
+                    "sample_id": args.sample_id,
+                    "chain_id": chain_id,
+                    "residue_index": index,
+                    "residue_name": residue.residue_name,
+                    "q_score": "" if q_value is None else q_value,
+                    "fsc_q": "" if f_value is None else f_value,
+                    "missing_backbone_atoms": ",".join(missing_backbone),
+                    "missing_sidechain_atoms": ",".join(missing_sidechain),
+                    "missing_sidechain_atom_count": len(missing_sidechain),
+                    "geometry_outlier_flags": ",".join(sorted(geometry_flags.get((chain_id, index), set()))),
+                    "clash_event_count": clash_counts.get((chain_id, index), 0),
+                }
+            )
+            if missing_backbone:
+                add_region(
+                    regions,
+                    sample_id=args.sample_id,
+                    chain_id=chain_id,
+                    start=index,
+                    end=index,
+                    stage_id=2,
+                    level1="BACKBONE_LOCAL_MISFIT",
+                    level2="local_pose_rsr_like",
+                    phenotype="missing_backbone_atom",
+                    reason=f"modeled residue lacks backbone atoms: {','.join(missing_backbone)}",
+                    q_scores=q_scores,
+                    fscq_scores=fscq_scores,
+                    halfmap_proxy=halfmap_proxy,
+                    fscq_usable=fscq_usable,
+                    halfmap_proxy_usable=halfmap_proxy_usable,
+                )
+            if missing_sidechain:
+                add_region(
+                    regions,
+                    sample_id=args.sample_id,
+                    chain_id=chain_id,
+                    start=index,
+                    end=index,
+                    stage_id=3,
+                    level1="SIDECHAIN_OR_LOCAL_CLASH",
+                    level2="sidechain_rotamer_like",
+                    phenotype="missing_sidechain_atoms",
+                    reason=f"sequence-consistent residue lacks heavy side-chain atoms: {','.join(missing_sidechain)}",
+                    q_scores=q_scores,
+                    fscq_scores=fscq_scores,
+                    halfmap_proxy=halfmap_proxy,
+                    fscq_usable=fscq_usable,
+                    halfmap_proxy_usable=halfmap_proxy_usable,
+                    missing_sidechain_atom_count=len(missing_sidechain),
+                )
+
+    stage2_positions: dict[str, list[int]] = defaultdict(list)
+    stage3_positions: dict[str, list[int]] = defaultdict(list)
+    for (chain_id, residue_index), flags in geometry_flags.items():
+        if flags & {"ramachandran_outlier", "cbeta_deviation"}:
+            stage2_positions[chain_id].append(residue_index)
+        if "rotamer_outlier" in flags:
+            stage3_positions[chain_id].append(residue_index)
+    for (chain_id, residue_index), count in clash_counts.items():
+        if count >= 2:
+            stage3_positions[chain_id].append(residue_index)
+
+    for chain_id, positions in sorted(stage2_positions.items()):
+        for raw_start, raw_end in contiguous_ranges(positions):
+            for start, end in chunk_range(raw_start, raw_end):
+                flags = sorted(
+                    {
+                        flag
+                        for index in range(start, end + 1)
+                        for flag in geometry_flags.get((chain_id, index), set())
+                        if flag in {"ramachandran_outlier", "cbeta_deviation"}
+                    }
+                )
+                add_region(
+                    regions,
+                    sample_id=args.sample_id,
+                    chain_id=chain_id,
+                    start=start,
+                    end=end,
+                    stage_id=2,
+                    level1="BACKBONE_LOCAL_MISFIT",
+                    level2="short_torsion_window_like",
+                    phenotype="backbone_geometry_outlier",
+                    reason="runtime PHENIX geometry flags: " + ",".join(flags),
+                    q_scores=q_scores,
+                    fscq_scores=fscq_scores,
+                    halfmap_proxy=halfmap_proxy,
+                    fscq_usable=fscq_usable,
+                    halfmap_proxy_usable=halfmap_proxy_usable,
+                )
+
+    for chain_id, positions in sorted(stage3_positions.items()):
+        for raw_start, raw_end in contiguous_ranges(positions):
+            for start, end in chunk_range(raw_start, raw_end):
+                flags = sorted(
+                    {
+                        flag
+                        for index in range(start, end + 1)
+                        for flag in geometry_flags.get((chain_id, index), set())
+                        if flag == "rotamer_outlier"
+                    }
+                )
+                max_clashes = max(clash_counts.get((chain_id, index), 0) for index in range(start, end + 1))
+                add_region(
+                    regions,
+                    sample_id=args.sample_id,
+                    chain_id=chain_id,
+                    start=start,
+                    end=end,
+                    stage_id=3,
+                    level1="SIDECHAIN_OR_LOCAL_CLASH",
+                    level2="sidechain_clash_pose_like" if max_clashes >= 2 else "sidechain_rotamer_like",
+                    phenotype="sidechain_or_clash_outlier",
+                    reason=(
+                        "runtime PHENIX local-detail flags="
+                        + (",".join(flags) or "none")
+                        + f"; max_clash_events={max_clashes}"
+                    ),
+                    q_scores=q_scores,
+                    fscq_scores=fscq_scores,
+                    halfmap_proxy=halfmap_proxy,
+                    fscq_usable=fscq_usable,
+                    halfmap_proxy_usable=halfmap_proxy_usable,
+                )
+
+    for chain_id in sorted(sequences):
+        modeled = sorted(index for chain, index in residues if chain == chain_id)
+        for left, right in zip(modeled, modeled[1:]):
+            if right != left + 1:
+                continue
+            left_residue = residues[(chain_id, left)]
+            right_residue = residues[(chain_id, right)]
+            if "C" not in left_residue.atoms or "N" not in right_residue.atoms:
+                continue
+            peptide_distance = distance(left_residue.atoms["C"], right_residue.atoms["N"])
+            if peptide_distance > 1.8:
+                add_region(
+                    regions,
+                    sample_id=args.sample_id,
+                    chain_id=chain_id,
+                    start=left,
+                    end=right,
+                    stage_id=1,
+                    level1="BROKEN_BACKBONE_CONNECTIVITY",
+                    level2="false_peptide_connectivity_like",
+                    phenotype="peptide_connectivity_break",
+                    reason=f"C-N distance {peptide_distance:.3f} A exceeds 1.8 A",
+                    q_scores=q_scores,
+                    fscq_scores=fscq_scores,
+                    halfmap_proxy=halfmap_proxy,
+                    fscq_usable=fscq_usable,
+                    halfmap_proxy_usable=halfmap_proxy_usable,
+                    gap_count=1,
+                    anchor_count=2,
+                )
+
+    af_region_rows = read_tsv(args.af_compatibility_regions)
+    af_region_lookup = {
+        (
+            row.get("chain_id", ""),
+            int(float(row.get("start_residue", "0"))),
+            int(float(row.get("end_residue", "0"))),
+            int(float(row.get("repair_stage_id", "0") or 0)),
+        ): row
+        for row in af_region_rows
+        if row.get("chain_id", "") and row.get("start_residue", "") and row.get("end_residue", "")
+    }
+    af_annotation_columns = [
+        "af_mean_plddt",
+        "af_min_plddt",
+        "af_mean_q_score",
+        "af_min_q_score",
+        "af_halfmap_supported_fraction",
+        "af_to_auto_ca_median_A",
+        "boundary_cn_distance_A",
+        "af_usable_residue_fraction",
+        "af_region_compatibility",
+        "af_guided_action_allowed",
+    ]
+    for region in regions:
+        key = (
+            str(region["chain_id"]),
+            int(region["start_residue"]),
+            int(region["end_residue"]),
+            int(region["repair_stage_id"]),
+        )
+        annotation = af_region_lookup.get(key, {})
+        for column in af_annotation_columns:
+            region[column] = annotation.get(column, "")
+        if (
+            region["runtime_phenotype"] == "terminal_missing_segment"
+            and str(annotation.get("af_guided_action_allowed", "")).lower() == "true"
+        ):
+            region["repairability_class"] = "REPAIRABLE_WITH_REFERENCE_SUPPORT"
+            region["candidate_actionability"] = "submit_ready"
+            region["coordinate_repair_modelable_flag"] = "true"
+            region["recommended_actions"] = (
+                "AF_GUIDED_TERMINAL_EXTENSION;ANCHOR_LOCKED_LOCAL_REGULARIZE"
+            )
+            region["release_stage_id"] = 1
+            region["candidate_reason"] = (
+                str(region["candidate_reason"])
+                + "; locally map-compatible AF prior permits low-confidence terminal extension"
+            )
+
+    def summary_metric(path: Path | None, keys: tuple[str, ...]) -> float | None:
+        if path is None or not path.exists():
+            return None
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        metrics = payload.get("metrics", {})
+        for key in keys:
+            value = safe_float(metrics.get(key))
+            if value is not None:
+                return value
+        return None
+
+    mean_q = summary_metric(args.qscore_summary, ("average_q_score", "overall_average_q"))
+    mean_f = summary_metric(args.fscq_summary, ("mean_fscq_normalized", "mean_fscq"))
+    raw_mean_f = summary_metric(args.fscq_summary, ("mean_fscq",))
+    fscq_reliability = (
+        "ok"
+        if fscq_usable and mean_f is not None
+        else ("technical_unusable" if args.fscq_reliability == "technical_unusable" else "missing")
+    )
+    map_evidence_complete = mean_q is not None and (
+        (fscq_reliability == "ok" and mean_f is not None) or halfmap_proxy_usable
+    )
+    chain_count = len({chain for chain, _ in residues})
+    residue_count = len(residues)
+    detected_gap_count = sum(int(row["gap_count"]) for row in regions)
+    released_gap_count = sum(
+        1 for row in regions
+        if int(row["repair_stage_id"]) == 1 and row["candidate_actionability"] == "submit_ready"
+    )
+    stage4_count = sum(1 for row in regions if int(row["release_stage_id"]) == 4)
+
+    sample_metrics = {
+        "freeze_id": "team41_adh_case_study_frozen_v1",
+        "sample_id": args.sample_id,
+        "init_mode": "with_sequence",
+        "resolution": args.resolution,
+        "resolution_bucket": "2.5-3.0",
+        "evaluation_status": "completed" if map_evidence_complete else "partial",
+        "qscore_reliability_flag": "ok" if mean_q is not None else "missing",
+        "fscq_reliability_flag": fscq_reliability,
+        "fscq_usable_flag": str(fscq_reliability == "ok").lower(),
+        "halfmap_proxy_reliability_flag": (
+            "ok"
+            if halfmap_proxy_usable
+            else (
+                "technical_unusable"
+                if args.halfmap_proxy_reliability == "technical_unusable"
+                else "missing"
+            )
+        ),
+        "map_support_evidence_source": (
+            "qscore_plus_fscq"
+            if fscq_reliability == "ok"
+            else (
+                "qscore_plus_halfmap_proxy"
+                if halfmap_proxy_usable
+                else "qscore_only_halfmap_technical_unusable"
+            )
+        ),
+        "mean_q_score": "" if mean_q is None else mean_q,
+        "mean_fsc_q": "" if mean_f is None else mean_f,
+        "raw_mean_fscq": "" if raw_mean_f is None else raw_mean_f,
+        "pred_residue_count": residue_count,
+        "pred_chain_count": chain_count,
+        "is_partial_model": "true",
+        "connectivity_selector_available_flag": "true",
+        "detected_gap_count": detected_gap_count,
+        "released_short_medium_gap_count": released_gap_count,
+        "stage4_or_heavy_long_gap_count": stage4_count,
+        "not_applicable_gap_count": stage4_count,
+        "AF_model_path": str(args.af_model) if args.af_model is not None else "",
+        "strict_complete_sample_mode": str(map_evidence_complete).lower(),
+        "repair_test_ready_sample_mode": str(any(row["candidate_actionability"] == "submit_ready" for row in regions)).lower(),
+        "geometry_outlier_count": sum(
+            1 for flags in geometry_flags.values()
+            if flags & {"ramachandran_outlier", "cbeta_deviation"}
+        ),
+        "clash_count": sum(clash_counts.values()) // 2,
+        "severe_error_residue_count": len(
+            {
+                key for key, flags in geometry_flags.items() if flags
+            }
+            | {key for key, count in clash_counts.items() if count >= 2}
+        ),
+        "init_model_path": str(args.model),
+        "full_map_path": str(args.full_map),
+        "half_map1_path": str(args.half_map_1),
+        "half_map2_path": str(args.half_map_2),
+        "fasta_path": str(args.fasta),
+        "init_model_path_status": "ok" if args.model.exists() else "missing",
+        "full_map_path_status": "ok" if args.full_map.exists() else "missing",
+        "half_map1_path_status": "ok" if args.half_map_1.exists() else "missing",
+        "half_map2_path_status": "ok" if args.half_map_2.exists() else "missing",
+        "AF_model_path_status": (
+            "ok" if args.af_model is not None and args.af_model.exists() else "missing"
+        ),
+        "runtime_gold_used": "false",
+        "runtime_human_model_used": "false",
+    }
+
+    out = args.output_dir
+    out.mkdir(parents=True, exist_ok=True)
+    residue_columns = list(residue_rows[0]) if residue_rows else []
+    region_columns = list(regions[0]) if regions else [
+        "sample_id", "init_mode", "region_id", "chain_id", "start_residue", "end_residue"
+    ]
+    write_tsv(out / "runtime_residue_evidence.tsv", residue_rows, residue_columns)
+    write_tsv(out / "runtime_region_candidates.tsv", regions, region_columns)
+    write_tsv(out / "runtime_sample_metrics.tsv", [sample_metrics], list(sample_metrics))
+    write_tsv(out / "stage0_inference_input.tsv", [sample_metrics], list(sample_metrics))
+
+    summary = {
+        "policy": "runtime_evidence_assembler_v1_no_human_no_gold",
+        "sample_id": args.sample_id,
+        "modeled_chains": chain_count,
+        "modeled_residues": residue_count,
+        "region_count": len(regions),
+        "region_counts_by_stage": {
+            str(stage): sum(1 for row in regions if int(row["repair_stage_id"]) == stage)
+            for stage in range(1, 5)
+        },
+        "region_counts_by_release_stage": {
+            str(stage): sum(1 for row in regions if int(row["release_stage_id"]) == stage)
+            for stage in range(1, 5)
+        },
+        "submit_ready_regions": sum(1 for row in regions if row["candidate_actionability"] == "submit_ready"),
+        "manual_or_stage4_regions": stage4_count,
+        "fscq_reliability_flag": fscq_reliability,
+        "halfmap_proxy_reliability_flag": (
+            "ok"
+            if halfmap_proxy_usable
+            else (
+                "technical_unusable"
+                if args.halfmap_proxy_reliability == "technical_unusable"
+                else "missing"
+            )
+        ),
+        "map_support_evidence_source": sample_metrics["map_support_evidence_source"],
+        "af_prior_status": sample_metrics["AF_model_path_status"],
+        "af_compatible_regions": sum(
+            str(row.get("af_guided_action_allowed", "")).lower() == "true" for row in regions
+        ),
+        "geometry_summary": geometry_summary,
+        "runtime_evidence_boundary": {
+            "allowed": [
+                "AUTO model",
+                "official full map",
+                "official half maps",
+                "target sequence",
+                "Q-score",
+                "FSC-Q",
+                "geometry",
+                "connectivity",
+                "AlphaFold prior only where local AF-map compatibility passed",
+            ],
+            "forbidden": ["HUMAN model", "deposited gold coordinates", "AUTO-to-HUMAN differences", "gold-derived repair labels"],
+        },
+    }
+    (out / "runtime_evidence_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

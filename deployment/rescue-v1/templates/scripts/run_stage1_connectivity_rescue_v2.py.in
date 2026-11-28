@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Sequential Stage1 v2 rescue for short gaps and abnormal peptide links."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import gemmi  # type: ignore
+
+from stage1_connectivity_core import event_signature, scan_connectivity_events
+
+
+BAD_LINK_ACTIONS = (
+    "PEPTIDE_FLIP",
+    "TORSION_WINDOW_RSR",
+    "ANCHOR_LOCKED_BACKBONE_RETRACE",
+    "BACKBONE_CRANKSHAFT_WINDOW",
+    "ANCHOR_LOCKED_BACKBONE_IDEALIZE",
+    "BACKBONE_GEOMETRY_CLEANUP",
+    "GEOMETRY_ONLY_LOWCONF_REGULARIZE",
+)
+
+GAP_CLEANUP_ACTIONS = (
+    "TORSION_WINDOW_RSR",
+    "ANCHOR_LOCKED_BACKBONE_RETRACE",
+    "BACKBONE_CRANKSHAFT_WINDOW",
+    "ANCHOR_LOCKED_BACKBONE_IDEALIZE",
+    "BACKBONE_GEOMETRY_CLEANUP",
+)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base-panel", type=Path, required=True)
+    parser.add_argument("--start-model", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--coot-script", type=Path, required=True)
+    parser.add_argument("--composite-script", type=Path, required=True)
+    parser.add_argument("--targeted-gap-script", type=Path, required=True)
+    parser.add_argument("--connectivity-gate-script", type=Path, required=True)
+    parser.add_argument("--geometry-gate-script", type=Path, required=True)
+    parser.add_argument("--python", default=sys.executable)
+    parser.add_argument("--coot-mini-rsr", default="/opt/ccpem-1.6.0/bin/coot-mini-rsr")
+    parser.add_argument("--max-short-gap-residues", type=int, default=3)
+    parser.add_argument("--max-events", type=int, default=200)
+    parser.add_argument("--coot-timeout-seconds", type=int, default=600)
+    return parser.parse_args()
+
+
+def read_tsv(path: Path) -> list[dict[str, str]]:
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        return [{key: value or "" for key, value in row.items()} for row in csv.DictReader(handle, delimiter="\t")]
+
+
+def write_tsv(path: Path, rows: Sequence[Mapping[str, Any]], columns: Sequence[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(columns), delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({column: row.get(column, "") for column in columns})
+
+
+def dump(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def load(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    value = json.loads(path.read_text(encoding="utf-8"))
+    return value if isinstance(value, dict) else {}
+
+
+def run(command: Sequence[str]) -> dict[str, Any]:
+    process = subprocess.run(list(command), text=True, capture_output=True, check=False)
+    return {
+        "command": list(command),
+        "return_code": process.returncode,
+        "stdout": process.stdout[-5000:],
+        "stderr": process.stderr[-5000:],
+    }
+
+
+def write_cif(source: Path, destination: Path) -> None:
+    structure = gemmi.read_structure(str(source))
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    structure.make_mmcif_document().write_file(str(destination))
+
+
+def one_row_panel(base: dict[str, str], event: dict[str, Any], model: Path, output_dir: Path) -> Path:
+    row: dict[str, Any] = dict(base)
+    left = int(event["left_residue"])
+    right = int(event["right_residue"])
+    row.update(
+        {
+            "rank": 1,
+            "region_id": f"{base['sample_id']}__with_sequence__{event['chain_id']}__S1V2_GAP_{left}_{right}",
+            "chain_id": event["chain_id"],
+            "start_residue": left,
+            "end_residue": right,
+            "gap_class": "SHORT_MISSING_GAP",
+            "repairability_status": "STAGE1_V2_MULTI_CANDIDATE",
+            "confidence_label": "runtime_recomputed",
+            "primary_strategy": "gapfill_then_connectivity_regularization",
+            "source_inventory": "stage1_v2_dynamic_scan",
+            "map_support_class": "runtime_local_sampling",
+            "classification_reasons": f"missing_residues={event.get('missing_residues', '')}",
+            "planned_actions": "GAPFILL_V2B_CONNECTIVITY_REPAIR->MULTI_CANDIDATE_BACKBONE_QC",
+            "action_name": "GAPFILL_V2B_CONNECTIVITY_REPAIR",
+            "execution_strategy": "sequential_accept_rollback",
+            "output_dir": str(output_dir),
+            "init_model_path": str(model),
+            "selection": f"chain {event['chain_id']} and resseq {left}:{right}",
+            "path_ready": True,
+        }
+    )
+    path = output_dir / "gap.panel.tsv"
+    write_tsv(path, [row], list(row))
+    return path
+
+
+def generate_gap_candidate(
+    args: argparse.Namespace,
+    base: dict[str, str],
+    event: dict[str, Any],
+    model: Path,
+    output_dir: Path,
+) -> tuple[Path | None, dict[str, Any]]:
+    panel = one_row_panel(base, event, model, output_dir)
+    backend_root = output_dir / "gap_backend"
+    result = run(
+        [
+            args.python,
+            str(args.composite_script),
+            "--panel",
+            str(panel),
+            "--row-index",
+            "1",
+            "--output-root",
+            str(backend_root),
+            "--targeted-gap-script",
+            str(args.targeted_gap_script),
+            "--coot-script",
+            str(args.coot_script),
+            "--python",
+            args.python,
+            "--coot-mini-rsr",
+            args.coot_mini_rsr,
+            "--max-missing-residues",
+            str(args.max_short_gap_residues),
+            "--coot-timeout-seconds",
+            str(args.coot_timeout_seconds),
+            "--residual-rsr-pass-limit",
+            "4",
+            "--allow-low-confidence-linear",
+        ]
+    )
+    event_dirs = [path for path in backend_root.glob("*") if path.is_dir()]
+    summary = load(event_dirs[0] / "composite_gap_fill_summary.json") if event_dirs else {}
+    candidate = Path(str(summary.get("rsr_output_model") or summary.get("targeted_output_model") or ""))
+    if result["return_code"] != 0 or not candidate.exists():
+        return None, {"run": result, "summary": summary}
+    return candidate, {"run": result, "summary": summary}
+
+
+def coot_candidate(
+    args: argparse.Namespace,
+    base: dict[str, str],
+    event: dict[str, Any],
+    model: Path,
+    action: str,
+    output_dir: Path,
+) -> tuple[Path | None, dict[str, Any]]:
+    left = int(event["left_residue"])
+    right = int(event["right_residue"])
+    if event["event_type"] == "BAD_CN_LINK":
+        selection_left, selection_right = left - 1, right + 1
+    else:
+        selection_left, selection_right = left, right
+    command = [
+        args.python,
+        str(args.coot_script),
+        "--workspace-root",
+        str(base.get("workspace_root") or base.get("sample_dir") or args.output_dir),
+        "--sample-id",
+        base["sample_id"],
+        "--init-mode",
+        "with_sequence",
+        "--region-id",
+        f"{base['sample_id']}__S1V2__{event['event_type']}__{event['chain_id']}__{left}_{right}",
+        "--action-name",
+        action,
+        "--output-dir",
+        str(output_dir),
+        "--selection",
+        f"chain {event['chain_id']} and resseq {selection_left}:{selection_right}",
+        "--full-map-path",
+        base["full_map_path"],
+        "--half-map1-path",
+        base.get("half_map1_path", ""),
+        "--half-map2-path",
+        base.get("half_map2_path", ""),
+        "--init-model-path",
+        str(model),
+        "--fasta-path",
+        base.get("fasta_path", ""),
+        "--prior-model-path",
+        base.get("prior_model_path", ""),
+        "--resolution",
+        base.get("resolution", ""),
+        "--nproc",
+        "1",
+        "--coot-mini-rsr",
+        args.coot_mini_rsr,
+        "--coot-timeout-seconds",
+        str(args.coot_timeout_seconds),
+        "--coot-max-selected-residues",
+        "12",
+    ]
+    result = run(command)
+    summary = load(output_dir / "coot_action_summary.json")
+    candidate = Path(str((summary.get("outputs") or {}).get("candidate_model_path") or ""))
+    if result["return_code"] != 0 or not candidate.exists():
+        return None, {"run": result, "summary": summary}
+    return candidate, {"run": result, "summary": summary}
+
+
+def evaluate_candidate(
+    args: argparse.Namespace,
+    base: dict[str, str],
+    event: dict[str, Any],
+    before: Path,
+    candidate: Path,
+    output_dir: Path,
+) -> dict[str, Any]:
+    connectivity_json = output_dir / "connectivity_gate.json"
+    connectivity_command = [
+        args.python,
+        str(args.connectivity_gate_script),
+        "--before-model",
+        str(before),
+        "--after-model",
+        str(candidate),
+        "--event-type",
+        str(event["event_type"]),
+        "--chain",
+        str(event["chain_id"]),
+        "--left-residue",
+        str(event["left_residue"]),
+        "--right-residue",
+        str(event["right_residue"]),
+        "--full-map",
+        base["full_map_path"],
+        "--output",
+        str(connectivity_json),
+    ]
+    for flag, key in (("--half-map-1", "half_map1_path"), ("--half-map-2", "half_map2_path"), ("--prior-model", "prior_model_path")):
+        if base.get(key):
+            connectivity_command.extend([flag, base[key]])
+    connectivity_run = run(connectivity_command)
+    connectivity = load(connectivity_json)
+    if connectivity_run["return_code"] != 0 or not connectivity.get("accepted"):
+        return {
+            "accepted": False,
+            "connectivity_run": connectivity_run,
+            "connectivity": connectivity,
+            "geometry": {},
+            "candidate_model": str(candidate),
+        }
+
+    geometry_json = output_dir / "geometry_gate.json"
+    geometry_run = run(
+        [
+            args.python,
+            str(args.geometry_gate_script),
+            "--before-model",
+            str(before),
+            "--after-model",
+            str(candidate),
+            "--chain",
+            str(event["chain_id"]),
+            "--start-residue",
+            str(event["left_residue"]),
+            "--end-residue",
+            str(event["right_residue"]),
+            "--cache-dir",
+            str(args.output_dir / "geometry_qc_cache"),
+            "--output",
+            str(geometry_json),
+        ]
+    )
+    geometry = load(geometry_json)
+    accepted = geometry_run["return_code"] == 0 and bool(geometry.get("accepted"))
+    map_ratios = [value for value in connectivity.get("map_common_atom_nonregression_ratios", []) if value is not None]
+    score = 1000.0 * (
+        int(connectivity.get("before_connectivity_event_count", 0)) - int(connectivity.get("after_connectivity_event_count", 0))
+    ) + 10.0 * min(map_ratios or [0.0])
+    return {
+        "accepted": accepted,
+        "score": score,
+        "confidence_label": connectivity.get("confidence_label", ""),
+        "connectivity_run": connectivity_run,
+        "connectivity": connectivity,
+        "geometry": geometry,
+        "candidate_model": str(candidate),
+    }
+
+
+def main() -> int:
+    args = parse_args()
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    rows = read_tsv(args.base_panel)
+    if len(rows) != 1:
+        raise SystemExit(f"Expected one base-panel row, found {len(rows)}")
+    base = rows[0]
+    current_model = args.start_model
+    initial_all = scan_connectivity_events(current_model)
+    attempted: set[tuple[str, str, int, int]] = set()
+    records: list[dict[str, Any]] = []
+
+    for step in range(1, args.max_events + 1):
+        scanned = scan_connectivity_events(current_model, max_local_gap=args.max_short_gap_residues)
+        actionable = [
+            item
+            for item in scanned
+            if item["event_type"] == "NUMBERING_GAP"
+            or (
+                item.get("cn_distance") is not None
+                and float(item["cn_distance"]) <= 6.0
+                and item.get("ca_distance") is not None
+                and float(item["ca_distance"]) <= 8.0
+            )
+        ]
+        event = next((item for item in actionable if event_signature(item) not in attempted), None)
+        if event is None:
+            break
+        attempted.add(event_signature(event))
+        event_dir = args.output_dir / "events" / f"event_{step:03d}_{event['event_type']}_{event['chain_id']}_{event['left_residue']}_{event['right_residue']}"
+        event_dir.mkdir(parents=True, exist_ok=True)
+        generation: dict[str, Any] = {}
+        evaluations: list[dict[str, Any]] = []
+
+        def assess(action: str, candidate: Path | None) -> bool:
+            if candidate is None:
+                return False
+            evaluation = evaluate_candidate(
+                args,
+                base,
+                event,
+                current_model,
+                candidate,
+                event_dir / f"qc_{len(evaluations) + 1:02d}",
+            )
+            evaluation["action"] = action
+            evaluations.append(evaluation)
+            return bool(evaluation.get("accepted"))
+
+        if event["event_type"] == "NUMBERING_GAP":
+            base_candidate, gap_details = generate_gap_candidate(args, base, event, current_model, event_dir)
+            generation["gap_backend"] = gap_details
+            passed = assess("GAPFILL_V2B_DIRECT", base_candidate)
+            if base_candidate is not None and not passed:
+                for action in GAP_CLEANUP_ACTIONS:
+                    candidate, details = coot_candidate(args, base, event, base_candidate, action, event_dir / action)
+                    generation[action] = details
+                    if assess(f"GAPFILL_V2B->{action}", candidate):
+                        break
+        else:
+            for action in BAD_LINK_ACTIONS:
+                candidate, details = coot_candidate(args, base, event, current_model, action, event_dir / action)
+                generation[action] = details
+                if assess(action, candidate):
+                    break
+        accepted = [value for value in evaluations if value.get("accepted")]
+        best = max(accepted, key=lambda value: float(value.get("score", 0.0))) if accepted else None
+        before_model = current_model
+        if best is not None:
+            current_model = Path(str(best["candidate_model"]))
+        record = {
+            "step": step,
+            **event,
+            "candidate_count": len(evaluations),
+            "accepted": best is not None,
+            "selected_action": best.get("action", "") if best else "",
+            "confidence_label": best.get("confidence_label", "") if best else "",
+            "before_model": str(before_model),
+            "selected_model": str(current_model) if best else "",
+            "event_dir": str(event_dir),
+            "generation": generation,
+            "evaluations": evaluations,
+        }
+        records.append(record)
+        dump(event_dir / "event_summary.json", record)
+        dump(args.output_dir / "progress.json", {"current_model": str(current_model), "records": records})
+
+    final_model = args.output_dir / "stage1_connectivity_v2_post_qc_model.cif"
+    write_cif(current_model, final_model)
+    final_all = scan_connectivity_events(final_model)
+    final_scanned = scan_connectivity_events(final_model, max_local_gap=args.max_short_gap_residues)
+    final_actionable = [
+        item
+        for item in final_scanned
+        if item["event_type"] == "NUMBERING_GAP"
+        or (
+            item.get("cn_distance") is not None
+            and float(item["cn_distance"]) <= 6.0
+            and item.get("ca_distance") is not None
+            and float(item["ca_distance"]) <= 8.0
+        )
+    ]
+    columns = [
+        "step", "event_type", "chain_id", "left_residue", "right_residue", "missing_residue_count",
+        "cn_distance", "ca_distance", "candidate_count", "accepted", "selected_action", "confidence_label",
+        "before_model", "selected_model", "event_dir",
+    ]
+    write_tsv(args.output_dir / "stage1_connectivity_v2_events.tsv", records, columns)
+    write_tsv(
+        args.output_dir / "remaining_connectivity_events.tsv",
+        final_all,
+        ["event_type", "chain_id", "left_residue", "right_residue", "missing_residue_count", "missing_residues", "cn_distance", "ca_distance"],
+    )
+    summary = {
+        "sample_id": base["sample_id"],
+        "runtime_gold_used": False,
+        "start_model": str(args.start_model),
+        "final_model": str(final_model),
+        "initial_total_connectivity_events": len(initial_all),
+        "final_total_connectivity_events": len(final_all),
+        "initial_numbering_gaps": sum(row["event_type"] == "NUMBERING_GAP" for row in initial_all),
+        "final_numbering_gaps": sum(row["event_type"] == "NUMBERING_GAP" for row in final_all),
+        "initial_bad_cn_links": sum(row["event_type"] == "BAD_CN_LINK" for row in initial_all),
+        "final_bad_cn_links": sum(row["event_type"] == "BAD_CN_LINK" for row in final_all),
+        "attempted_events": len(records),
+        "accepted_events": sum(bool(row["accepted"]) for row in records),
+        "remaining_actionable_events": len(final_actionable),
+        "remaining_gross_false_links_for_global_route": sum(
+            row["event_type"] == "BAD_CN_LINK"
+            and (
+                row.get("cn_distance") is None
+                or float(row["cn_distance"]) > 6.0
+                or row.get("ca_distance") is None
+                or float(row["ca_distance"]) > 8.0
+            )
+            for row in final_all
+        ),
+        "remaining_total_events": len(final_all),
+        "event_table": str(args.output_dir / "stage1_connectivity_v2_events.tsv"),
+        "remaining_event_table": str(args.output_dir / "remaining_connectivity_events.tsv"),
+    }
+    dump(args.output_dir / "stage1_connectivity_v2_summary.json", summary)
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

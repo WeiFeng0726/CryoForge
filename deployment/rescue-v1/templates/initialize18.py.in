@@ -1,0 +1,43 @@
+"""Validate inputs, then invoke the archived ModelAngelo wrapper exactly."""
+from pathlib import Path
+import os
+import subprocess
+import sys
+
+from prepare_historical import ROOT, checked, read, save, sha
+
+
+def run(index):
+    if not os.getenv('SLURM_JOB_ID') or not os.getenv('CUDA_VISIBLE_DEVICES'):
+        raise RuntimeError('Requires allocated GPU')
+    job=read(ROOT/'initial_model_job_manifest.json')[index]
+    spec=read(ROOT/'cohort.json')[index]
+    p=ROOT/'inputs'/spec['pdb']/'READY.json'
+    assets=read(p)
+    path=Path(job['request_path'])
+    req=read(path)
+    lock=read(ROOT/'ARCHIVED_SOURCE_LOCK.json')
+    checked(path,lock['requests'][str(path)])
+    checked(ROOT/'slurm/phase02_modelangelo_with_sequence.sbatch',lock['branch']['slurm/phase02_modelangelo_with_sequence.sbatch'])
+    if (assets['status']!='ready' or assets['runtime_gold_used'] or req['reference_model'] is not None or
+        Path(req['map_path']).resolve()!=Path(assets['compressed']['full']) or req['protein_fasta']!=assets['fasta']):
+        raise ValueError('Historical initializer input differs from validated assets')
+    for n in (assets['compressed']['full'],assets['fasta']):
+        checked(n,assets['hashes'][n])
+    dest=ROOT/'initializers'/spec['pdb']
+    dest.mkdir(parents=True)
+    try:
+        subprocess.run(['bash',str(ROOT/'slurm/phase02_modelangelo_with_sequence.sbatch')],check=True,cwd=dest)
+        out=Path(job['output_dir'])
+        model=out/'backend_output/backend_output.cif'
+        if not model.is_file() or model.stat().st_size==0:
+            raise ValueError('Expected historical initializer endpoint missing; no raw substitution')
+        save(dest/'READY.json',dict(status='ready',model=str(model),model_sha256=sha(model),
+                                   input_receipt_sha256=sha(p),request_sha256=sha(path)))
+    except Exception as e:
+        save(dest/'ERROR.json',dict(status='technical_hold',phase='modelangelo',reason=str(e)))
+        raise
+
+
+if __name__=='__main__':
+    run(int(sys.argv[1]))

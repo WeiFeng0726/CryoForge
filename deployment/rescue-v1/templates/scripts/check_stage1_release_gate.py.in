@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Block downstream repair when the Stage1 composite candidate is unsafe."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+import gemmi
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--initial-evidence", required=True)
+    parser.add_argument("--post-evidence", required=True)
+    parser.add_argument("--initial-qscore", required=True)
+    parser.add_argument("--post-qscore", required=True)
+    parser.add_argument("--initial-halfmap", required=True)
+    parser.add_argument("--post-halfmap", required=True)
+    parser.add_argument("--stage1-summary", required=True)
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--max-qscore-drop", type=float, default=0.02)
+    parser.add_argument("--max-halfmap-supported-drop", type=float, default=0.05)
+    parser.add_argument("--max-rama-outlier-increase", type=float, default=1.0)
+    parser.add_argument("--max-rotamer-outlier-increase", type=float, default=3.0)
+    parser.add_argument("--max-cbeta-outlier-increase", type=float, default=1.0)
+    parser.add_argument("--max-clashscore-increase", type=float, default=5.0)
+    parser.add_argument("--max-clashscore-fold", type=float, default=1.20)
+    return parser.parse_args()
+
+
+def load_json(path: str) -> dict[str, Any]:
+    with Path(path).open(encoding="utf-8") as handle:
+        value = json.load(handle)
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected JSON object: {path}")
+    return value
+
+
+def nested_number(data: dict[str, Any], *paths: tuple[str, ...]) -> float | None:
+    for path in paths:
+        value: Any = data
+        for key in path:
+            if not isinstance(value, dict) or key not in value:
+                break
+            value = value[key]
+        else:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def geometry_metric(evidence: dict[str, Any], tool: str, key: str) -> float | None:
+    block = evidence.get("geometry_summary", {}).get(tool, {})
+    if not isinstance(block, dict):
+        return None
+    for row in block.values():
+        if isinstance(row, dict) and key in row:
+            try:
+                return float(row[key])
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def qscore_average(summary: dict[str, Any]) -> float | None:
+    return nested_number(
+        summary,
+        ("metrics", "average_q_score"),
+        ("average_q_score",),
+        ("mean_q_score",),
+    )
+
+
+def halfmap_supported_fraction(summary: dict[str, Any]) -> float | None:
+    supported = nested_number(
+        summary,
+        ("support_class_counts", "halfmap_supported"),
+        ("halfmap_supported",),
+    )
+    total = nested_number(summary, ("residue_count",), ("total_residues",))
+    if supported is None or total is None or total <= 0:
+        return None
+    return supported / total
+
+
+def model_chain_ids(path: str) -> list[str]:
+    structure = gemmi.read_structure(path)
+    return sorted({chain.name for model in structure for chain in model})
+
+
+def main() -> int:
+    args = parse_args()
+    initial_evidence = load_json(args.initial_evidence)
+    post_evidence = load_json(args.post_evidence)
+    initial_qscore = load_json(args.initial_qscore)
+    post_qscore = load_json(args.post_qscore)
+    initial_halfmap = load_json(args.initial_halfmap)
+    post_halfmap = load_json(args.post_halfmap)
+    stage1 = load_json(args.stage1_summary)
+    checks: list[dict[str, Any]] = []
+
+    def check(name: str, passed: bool, **details: Any) -> None:
+        checks.append({"name": name, "passed": bool(passed), **details})
+
+    chain_ids = model_chain_ids(args.model)
+    malformed = [chain for chain in chain_ids if len(chain) != 1]
+    check(
+        "canonical_single_character_chain_ids",
+        bool(chain_ids) and not malformed,
+        observed_chain_ids=chain_ids,
+        malformed_chain_ids=malformed,
+    )
+
+    initial_chains = int(initial_evidence.get("modeled_chains", 0) or 0)
+    post_chains = int(post_evidence.get("modeled_chains", 0) or 0)
+    initial_residues = int(initial_evidence.get("modeled_residues", 0) or 0)
+    post_residues = int(post_evidence.get("modeled_residues", 0) or 0)
+    check(
+        "runtime_model_parseable",
+        initial_chains > 0 and post_chains > 0 and initial_residues > 0 and post_residues > 0,
+        initial_modeled_chains=initial_chains,
+        post_modeled_chains=post_chains,
+        initial_modeled_residues=initial_residues,
+        post_modeled_residues=post_residues,
+    )
+    check(
+        "chain_inventory_preserved",
+        initial_chains == post_chains,
+        initial_modeled_chains=initial_chains,
+        post_modeled_chains=post_chains,
+    )
+
+    initial_gaps = int(stage1.get("initial_gap_count", 0) or 0)
+    remaining_gaps = int(stage1.get("remaining_short_gap_count", 0) or 0)
+    accepted_gaps = int(stage1.get("accepted_gap_count", 0) or 0)
+    check(
+        "connectivity_not_worsened",
+        remaining_gaps <= initial_gaps and (accepted_gaps == 0 or remaining_gaps < initial_gaps),
+        initial_gap_count=initial_gaps,
+        accepted_gap_count=accepted_gaps,
+        remaining_gap_count=remaining_gaps,
+    )
+
+    q_before = qscore_average(initial_qscore)
+    q_after = qscore_average(post_qscore)
+    q_delta = None if q_before is None or q_after is None else q_after - q_before
+    check(
+        "full_map_qscore_non_regression",
+        q_delta is not None and q_delta >= -args.max_qscore_drop,
+        initial_average_qscore=q_before,
+        post_average_qscore=q_after,
+        delta=q_delta,
+        allowed_drop=args.max_qscore_drop,
+    )
+
+    half_before = halfmap_supported_fraction(initial_halfmap)
+    half_after = halfmap_supported_fraction(post_halfmap)
+    half_delta = None if half_before is None or half_after is None else half_after - half_before
+    check(
+        "halfmap_support_non_regression",
+        half_delta is not None and half_delta >= -args.max_halfmap_supported_drop,
+        initial_supported_fraction=half_before,
+        post_supported_fraction=half_after,
+        delta=half_delta,
+        allowed_drop=args.max_halfmap_supported_drop,
+    )
+
+    geometry_specs = [
+        ("ramachandran_outliers", "ramalyze", args.max_rama_outlier_increase),
+        ("rotamer_outliers", "rotalyze", args.max_rotamer_outlier_increase),
+        ("cbeta_outliers", "cbetadev", args.max_cbeta_outlier_increase),
+    ]
+    for name, tool, allowed in geometry_specs:
+        before = geometry_metric(initial_evidence, tool, "outlier_percentage")
+        after = geometry_metric(post_evidence, tool, "outlier_percentage")
+        delta = None if before is None or after is None else after - before
+        check(
+            f"{name}_non_regression",
+            delta is not None and delta <= allowed,
+            initial_percentage=before,
+            post_percentage=after,
+            delta_percentage_points=delta,
+            allowed_increase_percentage_points=allowed,
+        )
+
+    clash_before = geometry_metric(initial_evidence, "clashscore", "clashscore")
+    clash_after = geometry_metric(post_evidence, "clashscore", "clashscore")
+    clash_limit = None
+    if clash_before is not None:
+        clash_limit = max(
+            clash_before + args.max_clashscore_increase,
+            clash_before * args.max_clashscore_fold,
+        )
+    check(
+        "clashscore_non_regression",
+        clash_after is not None and clash_limit is not None and clash_after <= clash_limit,
+        initial_clashscore=clash_before,
+        post_clashscore=clash_after,
+        maximum_allowed=clash_limit,
+    )
+
+    passed = all(row["passed"] for row in checks)
+    payload = {
+        "status": "released_to_stage2" if passed else "stage1_rollback_or_manual_review_required",
+        "released_to_stage2": passed,
+        "runtime_gold_used": False,
+        "policy": "connectivity improvement plus map/half-map and geometry non-regression",
+        "checks": checks,
+        "failed_checks": [row["name"] for row in checks if not row["passed"]],
+    }
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(payload, indent=2))
+    return 0 if passed else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

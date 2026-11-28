@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Build submit-ready rescue panels for unresolved Stage1-3 regions."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+from collections import Counter, defaultdict
+from pathlib import Path, PurePosixPath
+from typing import Iterable, Mapping
+
+
+STAGE1_RESCUE_ROUTES = {
+    "STAGE1_SHORT_GAP_NO_SAFE_CANDIDATE": (
+        "LOCAL_BACKBONE_STITCH",
+        "REF_GUIDED_GAP_BRIDGE_LOWCONF",
+    ),
+    "STAGE1_LOCAL_BAD_LINK_NO_SAFE_CANDIDATE": (
+        "FALSE_LINK_SPLIT_ONLY",
+        "SPLIT_THEN_LOCAL_STITCH",
+    ),
+}
+
+STAGE2_RESCUE_ACTIONS = (
+    "TORSION_WINDOW_RSR",
+    "COOT_LOCAL_RSR",
+    "ANCHOR_LOCKED_BACKBONE_IDEALIZE",
+)
+
+STAGE3_RESCUE_REASONS = {
+    "candidate_qc_incomplete;missing_candidate_halfmap_proxy;missing_candidate_model",
+    "no_rotamer_or_clash_gain",
+    "rotamer_or_clash_tradeoff_regressed",
+}
+
+SERVER_ROOT = PurePosixPath(
+    "@RUN_ROOT@"
+)
+
+
+def read_tsv(path: Path) -> list[dict[str, str]]:
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        return [
+            {str(key): "" if value is None else str(value) for key, value in row.items() if key is not None}
+            for row in csv.DictReader(handle, delimiter="\t")
+        ]
+
+
+def write_tsv(path: Path, rows: Iterable[Mapping[str, object]]) -> None:
+    materialized = list(rows)
+    columns: list[str] = []
+    seen: set[str] = set()
+    for row in materialized:
+        for column in row:
+            if column not in seen:
+                columns.append(column)
+                seen.add(column)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        for row in materialized:
+            writer.writerow({column: row.get(column, "") for column in columns})
+
+
+def overlaps(left: Mapping[str, object], right: Mapping[str, object], buffer: int = 3) -> bool:
+    if left.get("sample_id") != right.get("sample_id") or left.get("chain_id") != right.get("chain_id"):
+        return False
+    left_start = int(str(left.get("start_residue", 0))) - buffer
+    left_end = int(str(left.get("end_residue", 0))) + buffer
+    right_start = int(str(right.get("start_residue", 0)))
+    right_end = int(str(right.get("end_residue", 0)))
+    return left_start <= right_end and right_start <= left_end
+
+
+def server_model(sample_id: str, stage: int) -> str:
+    runtime = SERVER_ROOT / "samples" / sample_id / "cryoforge_v1_runtime"
+    if stage == 1:
+        return str(runtime / "stage1_connectivity_v2" / "stage1_connectivity_v2_post_qc_model.cif")
+    if stage == 2:
+        return str(runtime / "stage1_connectivity_v2" / "stage1_connectivity_v2_post_qc_model.cif")
+    return str(runtime / "stage2_final_after_connectivity_v2" / "stage2_post_qc_model.cif")
+
+
+def stage1_rows(source: list[dict[str, str]]) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    panel: list[dict[str, object]] = []
+    excluded: list[dict[str, object]] = []
+    for row in source:
+        route = row.get("recommended_route", "")
+        actions = STAGE1_RESCUE_ROUTES.get(route)
+        base = {
+            **row,
+            "init_mode": "with_sequence",
+            "stage_id": "1",
+            "repair_stage_id": "1",
+            "release_stage_id": "1",
+            "start_residue": row["left_residue"],
+            "end_residue": row["right_residue"],
+            "region_length": str(int(row["right_residue"]) - int(row["left_residue"]) + 1),
+            "candidate_eligibility": "submit_ready",
+            "action_legal_flag": "true",
+            "current_model_path": server_model(row["sample_id"], 1),
+            "runtime_gold_used": "false",
+            "policy_source": "complex_case_unresolved_rescue_v1",
+            "source_decision_reason": route,
+            "rescue_confidence_target": (
+                "low_confidence_partial" if route == "STAGE1_SHORT_GAP_NO_SAFE_CANDIDATE" else "validated_or_partial"
+            ),
+            "qc_policy_label": "stage1_connectivity_geometry_map_halfmap_nonregression_v1",
+        }
+        base["region_id"] = (
+            f"{row['sample_id']}__S1_RESCUE__{row['event_type']}__{row['chain_id']}__"
+            f"{row['left_residue']}_{row['right_residue']}"
+        )
+        if not actions:
+            excluded.append({**base, "exclusion_reason": "global_or_stage4_route_not_locally_repairable"})
+            continue
+        for rank, action in enumerate(actions, start=1):
+            # Reference guidance remains legal only as a low-confidence probe;
+            # runtime preflight must still establish local prior/map compatibility.
+            panel.append(
+                {
+                    **base,
+                    "action_name": action,
+                    "rescue_action_rank": rank,
+                    "repairability_status": "rescue_preflight_required",
+                }
+            )
+    return panel, excluded
+
+
+def stage2_rows(source: list[dict[str, str]]) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    panel: list[dict[str, object]] = []
+    excluded: list[dict[str, object]] = []
+    for row in source:
+        if row.get("decision_reason") != "target_geometry_not_improved":
+            if row.get("decision_label") == "rollback":
+                excluded.append({**row, "exclusion_reason": "existing_map_halfmap_or_geometry_regression"})
+            continue
+        for rank, action in enumerate(STAGE2_RESCUE_ACTIONS, start=1):
+            panel.append(
+                {
+                    **row,
+                    "stage_id": "2",
+                    "repair_stage_id": "2",
+                    "release_stage_id": "2",
+                    "action_name": action,
+                    "selected_action": action,
+                    "action_legal_flag": "true",
+                    "candidate_eligibility": "submit_ready",
+                    "current_model_path": server_model(row["sample_id"], 2),
+                    "action_output_dir": "",
+                    "candidate_model_path": "",
+                    "runtime_gold_used": "false",
+                    "policy_source": "complex_case_unresolved_rescue_v1",
+                    "source_decision_reason": row.get("decision_reason", ""),
+                    "rescue_action_rank": rank,
+                    "rescue_confidence_target": "validated_or_partial",
+                    "qc_policy_label": "stage2_local_geometry_map_halfmap_nonregression_v1",
+                    "prepare_status": "ready",
+                }
+            )
+    return panel, excluded
+
+
+def stage3_actions(row: Mapping[str, str]) -> tuple[str, ...]:
+    missing_atoms = int(float(row.get("missing_sidechain_atom_count") or 0))
+    reason = row.get("decision_reason", "")
+    if reason.startswith("candidate_qc_incomplete"):
+        if missing_atoms > 0:
+            return ("SIDECHAIN_COMPLETE_FROM_SEQUENCE", "SIDECHAIN_GEOMETRY_REGULARIZE")
+        return ("CLASH_AWARE_ROTAMER_REPACK", "SIDECHAIN_GEOMETRY_REGULARIZE")
+    if reason == "rotamer_or_clash_tradeoff_regressed":
+        return ("SIDECHAIN_GEOMETRY_REGULARIZE", "CLASH_AWARE_ROTAMER_REPACK")
+    if missing_atoms > 0:
+        return (
+            "SIDECHAIN_COMPLETE_FROM_SEQUENCE",
+            "CLASH_AWARE_ROTAMER_REPACK",
+            "SIDECHAIN_GEOMETRY_REGULARIZE",
+        )
+    return ("CLASH_AWARE_ROTAMER_REPACK", "SIDECHAIN_GEOMETRY_REGULARIZE")
+
+
+def stage3_rows(
+    source: list[dict[str, str]], earlier_targets: list[dict[str, object]]
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    panel: list[dict[str, object]] = []
+    excluded: list[dict[str, object]] = []
+    for row in source:
+        reason = row.get("decision_reason", "")
+        if reason not in STAGE3_RESCUE_REASONS:
+            if row.get("decision_label") == "rollback":
+                excluded.append({**row, "exclusion_reason": "existing_map_halfmap_or_backbone_regression"})
+            continue
+        if any(overlaps(target, row) for target in earlier_targets):
+            excluded.append({**row, "exclusion_reason": "masked_by_earlier_stage_rescue_target"})
+            continue
+        for rank, action in enumerate(stage3_actions(row), start=1):
+            confidence = "low_confidence_partial" if row.get("map_support_class") in {
+                "map_support_unknown",
+                "map_weak_or_unsupported",
+            } else "validated_or_partial"
+            panel.append(
+                {
+                    **row,
+                    "stage_id": "3",
+                    "repair_stage_id": "3",
+                    "release_stage_id": "3",
+                    "action_name": action,
+                    "selected_action": action,
+                    "action_legal_flag": "true",
+                    "candidate_eligibility": "submit_ready",
+                    "current_model_path": server_model(row["sample_id"], 3),
+                    "action_output_dir": "",
+                    "candidate_model_path": "",
+                    "runtime_gold_used": "false",
+                    "policy_source": "complex_case_unresolved_rescue_v1",
+                    "source_decision_reason": reason,
+                    "rescue_action_rank": rank,
+                    "rescue_confidence_target": confidence,
+                    "qc_policy_label": "stage3_completeness_rotamer_clash_map_halfmap_backbone_nonregression_v1",
+                    "prepare_status": "ready",
+                }
+            )
+    return panel, excluded
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--project-root", type=Path, required=True)
+    parser.add_argument("--output-root", type=Path, required=True)
+    args = parser.parse_args()
+
+    stage1_source = read_tsv(
+        args.project_root / "final_stage1_connectivity_v2" / "stage1_connectivity_v2_unresolved.tsv"
+    )
+    stage2_source: list[dict[str, str]] = []
+    stage3_source: list[dict[str, str]] = []
+    for path in sorted((args.project_root / "final_connectivity_v2_stage23").glob("*/stage2_action_outcomes.deployable.tsv")):
+        stage2_source.extend(read_tsv(path))
+    for path in sorted((args.project_root / "final_connectivity_v2_stage23").glob("*/stage3_action_outcomes.deployable.tsv")):
+        stage3_source.extend(read_tsv(path))
+
+    stage1, excluded1 = stage1_rows(stage1_source)
+    stage2, excluded2 = stage2_rows(stage2_source)
+    earlier_targets = list({
+        (row["sample_id"], row["chain_id"], row["start_residue"], row["end_residue"]): row
+        for row in [*stage1, *stage2]
+    }.values())
+    stage3, excluded3 = stage3_rows(stage3_source, earlier_targets)
+
+    panels = {1: stage1, 2: stage2, 3: stage3}
+    for stage, rows in panels.items():
+        write_tsv(args.output_root / f"stage{stage}_rescue_actions.tsv", rows)
+        grouped: dict[str, list[dict[str, object]]] = defaultdict(list)
+        for row in rows:
+            grouped[str(row["sample_id"])].append(row)
+        for sample_id, sample_rows in grouped.items():
+            write_tsv(args.output_root / "panels" / sample_id / f"stage{stage}_rescue_actions.tsv", sample_rows)
+
+    excluded = [*excluded1, *excluded2, *excluded3]
+    write_tsv(args.output_root / "excluded_safety_or_scope.tsv", excluded)
+    unique_regions = {
+        stage: len({(row["sample_id"], row["region_id"]) for row in rows})
+        for stage, rows in panels.items()
+    }
+    summary = {
+        "policy": {
+            "positive_numerator": "standard_validated_improved + low_confidence_partial_improvement",
+            "primary_denominator": "executed_nonrollback_repair_regions",
+            "rollback_reporting": "reported_separately_as_safety_and_action_efficiency_audit",
+            "gold_used_at_runtime": False,
+        },
+        "stage_action_rows": {str(stage): len(rows) for stage, rows in panels.items()},
+        "stage_unique_regions": {str(stage): count for stage, count in unique_regions.items()},
+        "action_counts": {
+            str(stage): dict(Counter(str(row["action_name"]) for row in rows))
+            for stage, rows in panels.items()
+        },
+        "excluded_rows": len(excluded),
+        "excluded_reason_counts": dict(Counter(str(row.get("exclusion_reason", "")) for row in excluded)),
+    }
+    args.output_root.mkdir(parents=True, exist_ok=True)
+    (args.output_root / "rescue_summary.json").write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

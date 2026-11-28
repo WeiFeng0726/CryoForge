@@ -1,0 +1,1373 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+
+import gemmi  # type: ignore
+
+try:
+    import numpy as np  # type: ignore
+except ImportError:  # pragma: no cover
+    np = None  # type: ignore[assignment]
+
+import run_anchor_fragment_rebuild_action as base  # type: ignore
+
+AA3_TO_1 = {
+    "ALA": "A",
+    "ARG": "R",
+    "ASN": "N",
+    "ASP": "D",
+    "CYS": "C",
+    "GLN": "Q",
+    "GLU": "E",
+    "GLY": "G",
+    "HIS": "H",
+    "ILE": "I",
+    "LEU": "L",
+    "LYS": "K",
+    "MET": "M",
+    "PHE": "F",
+    "PRO": "P",
+    "SER": "S",
+    "THR": "T",
+    "TRP": "W",
+    "TYR": "Y",
+    "VAL": "V",
+}
+
+AA1_TO_3 = {one: three for three, one in AA3_TO_1.items()}
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Targeted anchor-to-anchor gap fill that must insert missing residues in the selected chain."
+    )
+    parser.add_argument("--workspace-root", required=True)
+    parser.add_argument("--sample-id", required=True)
+    parser.add_argument("--init-mode", required=True)
+    parser.add_argument("--region-id", required=True)
+    parser.add_argument("--action-name", default="TARGETED_GAP_FILL")
+    parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--mode-result-dir", default="")
+    parser.add_argument("--selection", required=True)
+    parser.add_argument("--full-map-path", required=True)
+    parser.add_argument("--half-map1-path", default="")
+    parser.add_argument("--half-map2-path", default="")
+    parser.add_argument("--init-model-path", required=True)
+    parser.add_argument("--fasta-path", default="")
+    parser.add_argument("--prior-model-path", default="")
+    parser.add_argument("--resolution", default="")
+    parser.add_argument("--nproc", default="1")
+    parser.add_argument("--max-missing-residues", type=int, default=12)
+    parser.add_argument("--max-anchor-ca-distance", type=float, default=42.0)
+    parser.add_argument("--max-anchor-c-n-distance", type=float, default=38.0)
+    parser.add_argument("--max-prior-anchor-rmsd", type=float, default=2.5)
+    parser.add_argument("--allow-low-confidence-linear", action="store_true")
+    parser.add_argument("--prefer-prior", action="store_true", default=True)
+    parser.add_argument("--min-high-confidence-full-z-mean", type=float, default=0.20)
+    parser.add_argument("--min-high-confidence-full-z-min", type=float, default=-0.60)
+    parser.add_argument("--min-high-confidence-half-corr", type=float, default=-0.10)
+    parser.add_argument("--min-ca-ca-distance", type=float, default=2.8)
+    parser.add_argument("--max-ca-ca-distance", type=float, default=5.0)
+    parser.add_argument("--min-c-n-distance", type=float, default=1.0)
+    parser.add_argument("--max-c-n-distance", type=float, default=2.2)
+    parser.add_argument("--target-generated-ca-spacing", type=float, default=3.85)
+    parser.add_argument("--allow-unknown-identity-backbone", action="store_true", default=True)
+    parser.add_argument(
+        "--disable-sequence-number-fallback",
+        action="store_true",
+        help=(
+            "Disable the low-confidence fallback that uses FASTA residue numbering directly "
+            "when anchor-based sequence alignment is inconclusive."
+        ),
+    )
+    parser.add_argument("--spatial-gap-mode", action="store_true")
+    parser.add_argument("--forced-missing-residue-count", type=int, default=0)
+    return parser.parse_args()
+
+
+def dump_json(path: Path, payload: Mapping[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def write_tsv(path: Path, rows: Sequence[Mapping[str, object]], columns: Sequence[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(columns), delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({column: row.get(column, "") for column in columns})
+
+
+def write_structure_outputs_safe(structure: gemmi.Structure, output_dir: Path) -> Dict[str, str]:
+    pdb_path = output_dir / "output_model.pdb"
+    cif_path = output_dir / "output_model.cif"
+    result: Dict[str, str] = {"output_model_pdb": "", "output_model_cif": ""}
+    structure.make_mmcif_document().write_file(str(cif_path))
+    result["output_model_cif"] = str(cif_path)
+    try:
+        structure.write_pdb(str(pdb_path))
+        result["output_model_pdb"] = str(pdb_path)
+    except Exception as exc:
+        result["output_model_pdb_error"] = str(exc)
+    return result
+
+
+def residue_number(residue: gemmi.Residue) -> Optional[int]:
+    return base.residue_number(residue)
+
+
+def atom_pos(residue: gemmi.Residue, atom_name: str) -> Optional[gemmi.Position]:
+    return base.atom_pos(residue, atom_name)
+
+
+def distance(a: Optional[gemmi.Position], b: Optional[gemmi.Position]) -> float:
+    return base.distance(a, b)
+
+
+def target_chain(model: gemmi.Model, chain_id: str) -> Optional[gemmi.Chain]:
+    return base.target_chain(model, chain_id)
+
+
+def residue_by_number(chain: gemmi.Chain) -> Dict[int, gemmi.Residue]:
+    return base.residue_by_number(chain)
+
+
+def parse_selection(selection: str) -> Tuple[str, int, int]:
+    return base.parse_selection(selection)
+
+
+def residue_id_string(residue: gemmi.Residue) -> str:
+    seqid = residue.seqid
+    insertion = str(seqid.icode or "").strip()
+    return f"{int(seqid.num)}{insertion}"
+
+
+def parse_residue_id(value: object) -> Tuple[int, str]:
+    text = str(value).strip()
+    match = re.match(r"^(-?\d+)([A-Za-z]?)$", text)
+    if not match:
+        raise ValueError(f"Unsupported residue id for insertion: {value!r}")
+    return int(match.group(1)), match.group(2)
+
+
+def set_residue_seqid(residue: gemmi.Residue, residue_id: object) -> None:
+    num, insertion = parse_residue_id(residue_id)
+    # gemmi builds differ in how they handle an empty insertion code in the
+    # two-argument constructor. String construction is stable for both plain
+    # residue numbers and insertion-code ids such as 42A.
+    residue.seqid = gemmi.SeqId(f"{num}{insertion}")
+
+
+def synthetic_insertion_ids(left_no: int, count: int) -> List[str]:
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    ids: List[str] = []
+    for idx in range(int(count)):
+        if idx < len(alphabet):
+            suffix = alphabet[idx]
+        else:
+            suffix = f"X{idx + 1}"
+        ids.append(f"{int(left_no)}{suffix}")
+    return ids
+
+
+def read_fasta_records(path_text: str) -> List[Tuple[str, str]]:
+    path = Path(str(path_text or ""))
+    if not path.exists():
+        return []
+    records: List[Tuple[str, str]] = []
+    header = ""
+    chunks: List[str] = []
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith(">"):
+            if chunks:
+                records.append((header, "".join(chunks)))
+            header = line[1:].strip()
+            chunks = []
+            continue
+        chunks.append("".join(ch for ch in line.upper() if "A" <= ch <= "Z"))
+    if chunks:
+        records.append((header, "".join(chunks)))
+    return [(header, seq) for header, seq in records if seq]
+
+
+def residue_one_letter(residue: gemmi.Residue) -> str:
+    return AA3_TO_1.get(str(residue.name).strip().upper(), "X")
+
+
+def sequence_anchors(chain: gemmi.Chain, left_no: int, right_no: int) -> Tuple[List[Tuple[int, str]], List[Tuple[int, str]]]:
+    all_anchors: List[Tuple[int, str]] = []
+    local_anchors: List[Tuple[int, str]] = []
+    local_start = left_no - 30
+    local_end = right_no + 30
+    for residue in chain:
+        resno = residue_number(residue)
+        if resno is None:
+            continue
+        aa = residue_one_letter(residue)
+        if aa == "X":
+            continue
+        pair = (int(resno), aa)
+        all_anchors.append(pair)
+        if local_start <= int(resno) <= local_end:
+            local_anchors.append(pair)
+    if len(all_anchors) > 300:
+        step = max(1, len(all_anchors) // 300)
+        all_anchors = all_anchors[::step]
+    return all_anchors, local_anchors
+
+
+def score_shift(anchors: Sequence[Tuple[int, str]], fasta: str, shift: int) -> Dict[str, object]:
+    comparable = 0
+    matches = 0
+    for resno, aa in anchors:
+        pos = int(resno) + int(shift)
+        if 0 <= pos < len(fasta):
+            comparable += 1
+            if fasta[pos] == aa:
+                matches += 1
+    identity = matches / comparable if comparable else 0.0
+    return {"comparable": comparable, "matches": matches, "identity": round(identity, 4)}
+
+
+def candidate_shifts(anchors: Sequence[Tuple[int, str]], fasta: str, left_no: int) -> List[int]:
+    counts: Dict[int, int] = {}
+    positions_by_aa: Dict[str, List[int]] = {}
+    for idx, aa in enumerate(fasta):
+        positions_by_aa.setdefault(aa, []).append(idx)
+    sampled = list(anchors)
+    if len(sampled) > 120:
+        step = max(1, len(sampled) // 120)
+        sampled = sampled[::step]
+    for resno, aa in sampled:
+        for pos in positions_by_aa.get(aa, []):
+            shift = int(pos) - int(resno)
+            counts[shift] = counts.get(shift, 0) + 1
+    direct_shift = -1
+    nearby_shift = -int(left_no) if left_no else -1
+    ranked = sorted(counts, key=lambda value: counts[value], reverse=True)[:40]
+    out: List[int] = []
+    for shift in [direct_shift, nearby_shift] + ranked:
+        if shift not in out:
+            out.append(shift)
+    return out
+
+
+def resolve_gap_sequence_identity(
+    chain: gemmi.Chain,
+    candidate: Mapping[str, object],
+    fasta_path: str,
+) -> Dict[str, object]:
+    left_no = int(candidate.get("left_residue") or 0)
+    right_no = int(candidate.get("right_residue") or 0)
+    missing_resnos = [int(v) for v in candidate.get("missing_residues", [])] or list(range(left_no + 1, right_no))
+    records = read_fasta_records(fasta_path)
+    if not records:
+        return {
+            "sequence_identity_status": "sequence_identity_unresolved_missing_fasta",
+            "sequence_identity_resolved": False,
+            "residue_name_by_number": {},
+        }
+    all_anchors, local_anchors = sequence_anchors(chain, left_no, right_no)
+    if not all_anchors:
+        return {
+            "sequence_identity_status": "sequence_identity_unresolved_no_model_sequence_anchors",
+            "sequence_identity_resolved": False,
+            "residue_name_by_number": {},
+        }
+    best: Optional[Dict[str, object]] = None
+    for header, fasta in records:
+        for shift in candidate_shifts(all_anchors, fasta, left_no):
+            global_score = score_shift(all_anchors, fasta, shift)
+            local_score = score_shift(local_anchors, fasta, shift) if local_anchors else {"comparable": 0, "matches": 0, "identity": 0.0}
+            score = (
+                float(global_score["identity"])
+                + 0.35 * float(local_score["identity"])
+                + 0.002 * int(global_score["matches"])
+                + 0.01 * int(local_score["matches"])
+            )
+            row = {
+                "fasta_header": header,
+                "fasta_shift": shift,
+                "global_sequence_identity": global_score["identity"],
+                "global_sequence_matches": global_score["matches"],
+                "global_sequence_comparable": global_score["comparable"],
+                "local_sequence_identity": local_score["identity"],
+                "local_sequence_matches": local_score["matches"],
+                "local_sequence_comparable": local_score["comparable"],
+                "score": round(score, 4),
+                "fasta": fasta,
+            }
+            if best is None or float(row["score"]) > float(best["score"]):
+                best = row
+    if best is None:
+        return {
+            "sequence_identity_status": "sequence_identity_unresolved_no_fasta_alignment",
+            "sequence_identity_resolved": False,
+            "residue_name_by_number": {},
+        }
+    local_comparable = int(best.get("local_sequence_comparable") or 0)
+    global_comparable = int(best.get("global_sequence_comparable") or 0)
+    local_identity = float(best.get("local_sequence_identity") or 0.0)
+    global_identity = float(best.get("global_sequence_identity") or 0.0)
+    local_ok = local_comparable >= 2 and local_identity >= 0.50
+    global_ok = global_comparable >= 8 and global_identity >= 0.55
+    if not (local_ok or global_ok):
+        return {
+            **{k: v for k, v in best.items() if k != "fasta"},
+            "sequence_identity_status": "sequence_identity_unresolved_alignment_low_confidence",
+            "sequence_identity_resolved": False,
+            "residue_name_by_number": {},
+        }
+    fasta = str(best["fasta"])
+    shift = int(best["fasta_shift"])
+    residue_name_by_number: Dict[int, str] = {}
+    inserted_one_letter: List[str] = []
+    for resno in missing_resnos:
+        pos = int(resno) + shift
+        if pos < 0 or pos >= len(fasta):
+            return {
+                **{k: v for k, v in best.items() if k != "fasta"},
+                "sequence_identity_status": "sequence_identity_unresolved_missing_residue_outside_fasta",
+                "sequence_identity_resolved": False,
+                "residue_name_by_number": {},
+            }
+        aa = fasta[pos]
+        residue_name_by_number[int(resno)] = AA1_TO_3.get(aa, "UNK")
+        inserted_one_letter.append(aa)
+    if any(name == "UNK" for name in residue_name_by_number.values()):
+        return {
+            **{k: v for k, v in best.items() if k != "fasta"},
+            "sequence_identity_status": "sequence_identity_unresolved_nonstandard_fasta_residue",
+            "sequence_identity_resolved": False,
+            "residue_name_by_number": {},
+        }
+    return {
+        **{k: v for k, v in best.items() if k != "fasta"},
+        "sequence_identity_status": "sequence_identity_resolved_by_fasta_chain_alignment",
+        "sequence_identity_resolved": True,
+        "residue_name_by_number": residue_name_by_number,
+        "inserted_one_letter_sequence": "".join(inserted_one_letter),
+        "inserted_residue_names": ",".join(residue_name_by_number[resno] for resno in missing_resnos),
+        "missing_residue_numbers": ",".join(str(v) for v in missing_resnos),
+    }
+
+
+def remove_atom_by_name(residue: gemmi.Residue, atom_name: str) -> None:
+    try:
+        for idx in range(len(residue) - 1, -1, -1):
+            if residue[idx].name.strip() == atom_name:
+                del residue[idx]
+    except Exception:
+        return
+
+
+def apply_sequence_identity_to_inserted_residues(
+    chain: gemmi.Chain,
+    inserted: Sequence[Dict[str, object]],
+    residue_name_by_number: Mapping[int, str],
+) -> None:
+    by_no = residue_by_number(chain)
+    for row in inserted:
+        try:
+            resno = int(row.get("residue_number") or 0)
+        except Exception:
+            continue
+        residue_name = str(residue_name_by_number.get(resno, "")).strip().upper()
+        if not residue_name:
+            continue
+        residue = by_no.get(resno)
+        if residue is None:
+            continue
+        residue.name = residue_name
+        if residue_name in {"GLY", "UNK"}:
+            remove_atom_by_name(residue, "CB")
+
+
+def unknown_identity_for_gap(candidate: Mapping[str, object]) -> Dict[str, object]:
+    left_no = int(candidate.get("left_residue") or 0)
+    right_no = int(candidate.get("right_residue") or 0)
+    missing_values = candidate.get("insert_residue_ids") or candidate.get("missing_residues", [])
+    if isinstance(missing_values, str):
+        missing_resnos = [value.strip() for value in missing_values.split(",") if value.strip()]
+    else:
+        missing_resnos = [str(value).strip() for value in missing_values if str(value).strip()]  # type: ignore[union-attr]
+    if not missing_resnos:
+        if bool(candidate.get("spatial_gap_mode")):
+            missing_resnos = synthetic_insertion_ids(left_no, int(candidate.get("missing_residue_count") or 0))
+        else:
+            missing_resnos = [str(value) for value in range(left_no + 1, right_no)]
+    return {
+        "sequence_identity_status": "unknown_identity_backbone_only_without_sequence",
+        "sequence_identity_resolved": True,
+        "residue_name_by_number": {str(resno): "UNK" for resno in missing_resnos},
+        "inserted_one_letter_sequence": "X" * len(missing_resnos),
+        "inserted_residue_names": ",".join("UNK" for _ in missing_resnos),
+        "missing_residue_numbers": ",".join(str(v) for v in missing_resnos),
+        "identity_confidence": "unknown_identity_low_confidence",
+    }
+
+
+def direct_sequence_number_identity_for_gap(candidate: Mapping[str, object], fasta_path: str) -> Dict[str, object]:
+    """Low-confidence fallback for sequence-aware models with stable residue numbering.
+
+    The anchor-based alignment above is deliberately conservative. In many Stage1 gap
+    cases the model is fragmented enough that anchors are sparse, while the selected
+    residue numbers still match the supplied sequence convention. This fallback uses
+    residue_number - 1 as the FASTA index and keeps the result explicitly labelled as
+    low confidence so post-QC and reports do not treat it as a map-resolved repair.
+    """
+    left_no = int(candidate.get("left_residue") or 0)
+    right_no = int(candidate.get("right_residue") or 0)
+    raw_values = candidate.get("insert_residue_ids") or candidate.get("missing_residues", [])
+    if isinstance(raw_values, str):
+        raw_missing = [value.strip() for value in raw_values.split(",") if value.strip()]
+    else:
+        raw_missing = [str(value).strip() for value in raw_values if str(value).strip()]  # type: ignore[union-attr]
+    if not raw_missing:
+        raw_missing = [str(value) for value in range(left_no + 1, right_no)]
+
+    numeric_missing: List[int] = []
+    for value in raw_missing:
+        try:
+            numeric_missing.append(parse_residue_id(value)[0])
+        except Exception:
+            return {
+                "sequence_identity_status": "sequence_identity_unresolved_direct_numbering_non_numeric_insert_ids",
+                "sequence_identity_resolved": False,
+                "residue_name_by_number": {},
+            }
+
+    records = read_fasta_records(fasta_path)
+    if not records:
+        return {
+            "sequence_identity_status": "sequence_identity_unresolved_direct_numbering_missing_fasta",
+            "sequence_identity_resolved": False,
+            "residue_name_by_number": {},
+        }
+
+    candidates: List[Dict[str, object]] = []
+    for header, fasta in records:
+        residue_name_by_number: Dict[object, str] = {}
+        one_letters: List[str] = []
+        ok = True
+        for text_id, resno in zip(raw_missing, numeric_missing):
+            pos = int(resno) - 1
+            if pos < 0 or pos >= len(fasta):
+                ok = False
+                break
+            aa = fasta[pos].upper()
+            residue_name = AA1_TO_3.get(aa, "")
+            if not residue_name:
+                ok = False
+                break
+            residue_name_by_number[str(text_id)] = residue_name
+            residue_name_by_number[int(resno)] = residue_name
+            one_letters.append(aa)
+        if not ok:
+            continue
+        # Prefer records whose length is most compatible with the selected numbering.
+        max_resno = max(numeric_missing) if numeric_missing else 0
+        length_penalty = abs(len(fasta) - max_resno)
+        candidates.append(
+            {
+                "fasta_header": header,
+                "fasta_length": len(fasta),
+                "length_penalty": length_penalty,
+                "residue_name_by_number": residue_name_by_number,
+                "inserted_one_letter_sequence": "".join(one_letters),
+                "inserted_residue_names": ",".join(str(residue_name_by_number[str(text_id)]) for text_id in raw_missing),
+                "missing_residue_numbers": ",".join(str(v) for v in raw_missing),
+            }
+        )
+    if not candidates:
+        return {
+            "sequence_identity_status": "sequence_identity_unresolved_direct_numbering_outside_fasta",
+            "sequence_identity_resolved": False,
+            "residue_name_by_number": {},
+        }
+    best = sorted(candidates, key=lambda row: (int(row["length_penalty"]), -int(row["fasta_length"])))[0]
+    return {
+        **best,
+        "sequence_identity_status": "sequence_identity_resolved_by_direct_residue_number_fallback",
+        "sequence_identity_resolved": True,
+        "identity_confidence": "low_confidence_direct_residue_number_fallback",
+    }
+
+
+def ca_path_lengths(left_ca: gemmi.Position, points: Sequence[Tuple[int, gemmi.Position]], right_ca: gemmi.Position) -> List[float]:
+    positions = [left_ca] + [pos for _offset, pos in points] + [right_ca]
+    lengths: List[float] = []
+    for left, right in zip(positions, positions[1:]):
+        lengths.append(distance(left, right))
+    return lengths
+
+
+def arc_path_points(
+    left_ca: gemmi.Position,
+    right_ca: gemmi.Position,
+    missing_count: int,
+    *,
+    target_ca_spacing: float,
+) -> Tuple[List[Tuple[int, gemmi.Position]], Dict[str, object]]:
+    left_tuple = base.pos_tuple(left_ca)
+    right_tuple = base.pos_tuple(right_ca)
+    direction = base.vec_sub(right_tuple, left_tuple)
+    direct_distance = base.vec_norm(direction)
+    if direct_distance < 1e-6:
+        direction = (1.0, 0.0, 0.0)
+        direct_distance = 1.0
+    unit = base.vec_unit(direction)
+    normal = base.vec_cross(unit, (0.0, 0.0, 1.0))
+    if base.vec_norm(normal) < 1e-6:
+        normal = base.vec_cross(unit, (0.0, 1.0, 0.0))
+    normal = base.vec_unit(normal)
+    segment_count = int(missing_count) + 1
+    target_total = max(direct_distance, float(target_ca_spacing) * float(segment_count))
+
+    def curve_point(t: float, amplitude: float) -> Tuple[float, float, float]:
+        along = base.vec_add(left_tuple, base.vec_scale(direction, t))
+        return base.vec_add(along, base.vec_scale(normal, amplitude * math.sin(math.pi * t)))
+
+    def dense_curve(amplitude: float) -> List[Tuple[float, float, float]]:
+        steps = max(240, int(segment_count) * 80)
+        return [curve_point(i / float(steps), amplitude) for i in range(steps + 1)]
+
+    def tuple_distance(a: Sequence[float], b: Sequence[float]) -> float:
+        return math.sqrt(sum((float(x) - float(y)) ** 2 for x, y in zip(a, b)))
+
+    def total_length(points: Sequence[Sequence[float]]) -> float:
+        return sum(tuple_distance(left, right) for left, right in zip(points, points[1:]))
+
+    def resample_equal_arclength(points: Sequence[Tuple[float, float, float]], count: int) -> List[gemmi.Position]:
+        if not points:
+            return [left_ca, right_ca]
+        cumulative = [0.0]
+        for left, right in zip(points, points[1:]):
+            cumulative.append(cumulative[-1] + tuple_distance(left, right))
+        total = cumulative[-1]
+        if total <= 1e-6:
+            return [left_ca, right_ca]
+        out: List[gemmi.Position] = []
+        cursor = 0
+        for idx in range(count + 1):
+            target = total * idx / float(count)
+            while cursor + 1 < len(cumulative) and cumulative[cursor + 1] < target:
+                cursor += 1
+            if cursor + 1 >= len(points):
+                out.append(base.tuple_pos(points[-1]))
+                continue
+            span = cumulative[cursor + 1] - cumulative[cursor]
+            frac = 0.0 if span <= 1e-9 else (target - cumulative[cursor]) / span
+            left = points[cursor]
+            right = points[cursor + 1]
+            interp = tuple(float(left[i]) + (float(right[i]) - float(left[i])) * frac for i in range(3))
+            out.append(base.tuple_pos(interp))
+        return out
+
+    low = 0.0
+    high = max(float(target_ca_spacing) * float(segment_count), direct_distance)
+    for _ in range(40):
+        mid = (low + high) / 2.0
+        if total_length(dense_curve(mid)) < target_total:
+            low = mid
+        else:
+            high = mid
+    amplitude = high
+    dense = dense_curve(amplitude)
+    positions = resample_equal_arclength(dense, segment_count)
+    points = [(idx, positions[idx]) for idx in range(1, int(missing_count) + 1)]
+    lengths = [distance(left, right) for left, right in zip(positions, positions[1:])]
+    return points, {
+        "path_mode": "sequence_aware_arc",
+        "direct_anchor_ca_distance": round(direct_distance, 4),
+        "target_ca_spacing": round(float(target_ca_spacing), 4),
+        "arc_amplitude": round(amplitude, 4),
+        "generated_ca_segment_min": round(min(lengths), 4) if lengths else "",
+        "generated_ca_segment_max": round(max(lengths), 4) if lengths else "",
+        "generated_ca_segment_mean": round(sum(lengths) / len(lengths), 4) if lengths else "",
+    }
+
+
+def sequence_guided_insert_missing_backbone(
+    chain: gemmi.Chain,
+    candidate: Mapping[str, object],
+    left: gemmi.Residue,
+    right: gemmi.Residue,
+    residue_name_by_number: Mapping[object, str],
+    args: argparse.Namespace,
+) -> Tuple[List[Dict[str, object]], Dict[str, object]]:
+    missing_count = int(candidate.get("missing_residue_count") or 0)
+    left_no = int(candidate.get("left_residue") or 0)
+    left_index = int(candidate.get("left_index") or 0)
+    right_index = int(candidate.get("right_index") or 0)
+    insert_values = candidate.get("insert_residue_ids") or candidate.get("missing_residues", [])
+    if isinstance(insert_values, str):
+        insert_residue_ids = [value.strip() for value in insert_values.split(",") if value.strip()]
+    else:
+        insert_residue_ids = [str(value).strip() for value in insert_values if str(value).strip()]  # type: ignore[union-attr]
+    if not insert_residue_ids:
+        insert_residue_ids = [str(left_no + offset) for offset in range(1, missing_count + 1)]
+    if len(insert_residue_ids) != missing_count:
+        raise ValueError(
+            f"Inserted residue id count mismatch: {len(insert_residue_ids)} ids for {missing_count} residues."
+        )
+    left_ca = atom_pos(left, "CA")
+    right_ca = atom_pos(right, "CA")
+    if left_ca is None or right_ca is None:
+        raise ValueError("Missing anchor CA atoms.")
+    try:
+        points, path_info = base.candidate_path_points_smooth(chain, left_index, right_index, left, right, missing_count)
+    except Exception as exc:
+        points = base.candidate_path_points(left, right, missing_count)
+        path_info = {"path_mode": "line", "smooth_path_status": f"smooth_path_failed:{exc}"}
+    lengths = ca_path_lengths(left_ca, points, right_ca)
+    if lengths and min(lengths) < float(args.min_ca_ca_distance):
+        points, arc_info = arc_path_points(
+            left_ca,
+            right_ca,
+            missing_count,
+            target_ca_spacing=float(args.target_generated_ca_spacing),
+        )
+        path_info = {
+            **path_info,
+            **arc_info,
+            "path_replaced_reason": "generated_ca_spacing_below_minimum",
+            "previous_generated_ca_segment_min": round(min(lengths), 4),
+            "previous_generated_ca_segment_mean": round(sum(lengths) / len(lengths), 4),
+        }
+    direction = base.vec_sub(base.pos_tuple(right_ca), base.pos_tuple(left_ca))
+    normal = base.vec_cross(direction, (0.0, 0.0, 1.0))
+    if base.vec_norm(normal) < 1e-6:
+        normal = base.vec_cross(direction, (0.0, 1.0, 0.0))
+    ca_positions = [left_ca] + [pos for _offset, pos in points] + [right_ca]
+    inserted: List[Dict[str, object]] = []
+    for point_index, (offset, ca_pos) in reversed(list(enumerate(points, start=1))):
+        residue_id = insert_residue_ids[int(offset) - 1]
+        residue_name = str(
+            residue_name_by_number.get(str(residue_id), residue_name_by_number.get(parse_residue_id(residue_id)[0], ""))
+        ).strip().upper()
+        if not residue_name:
+            raise ValueError(f"Missing sequence identity for inserted residue {residue_id}.")
+        local_direction = base.vec_sub(base.pos_tuple(ca_positions[point_index + 1]), base.pos_tuple(ca_positions[point_index - 1]))
+        residue = base.build_ala_residue(parse_residue_id(residue_id)[0], ca_pos, local_direction, normal)
+        set_residue_seqid(residue, residue_id)
+        residue.name = residue_name
+        if residue_name in {"GLY", "UNK"}:
+            remove_atom_by_name(residue, "CB")
+        chain.add_residue(residue, pos=right_index)
+    for offset, ca_pos in points:
+        residue_id = insert_residue_ids[int(offset) - 1]
+        inserted.append(
+            {
+                "residue_number": residue_id,
+                "residue_name": residue_name_by_number.get(str(residue_id), residue_name_by_number.get(parse_residue_id(residue_id)[0], "")),
+                "atom_mode": f"sequence_guided_backbone_cb_{path_info.get('path_mode', 'line')}_gap_fill",
+                "x": round(ca_pos.x, 3),
+                "y": round(ca_pos.y, 3),
+                "z": round(ca_pos.z, 3),
+            }
+        )
+    return inserted, path_info
+
+
+def strict_range_status(
+    chain: gemmi.Chain,
+    start: int,
+    end: int,
+    *,
+    min_ca_ca_distance: float = 2.8,
+    max_ca_ca_distance: float = 5.0,
+    min_c_n_distance: float = 1.0,
+    max_c_n_distance: float = 2.2,
+) -> Dict[str, object]:
+    by_no = residue_by_number(chain)
+    present: List[int] = []
+    missing: List[int] = []
+    break_rows: List[Dict[str, object]] = []
+    for resno in range(start, end + 1):
+        residue = by_no.get(resno)
+        if residue is not None and atom_pos(residue, "CA") is not None:
+            present.append(resno)
+        else:
+            missing.append(resno)
+    for left_no in range(start, end):
+        right_no = left_no + 1
+        left = by_no.get(left_no)
+        right = by_no.get(right_no)
+        if left is None or right is None:
+            break_rows.append({"left": left_no, "right": right_no, "reason": "missing_residue_at_pair"})
+            continue
+        ca_distance = distance(atom_pos(left, "CA"), atom_pos(right, "CA"))
+        c_n_distance = distance(atom_pos(left, "C"), atom_pos(right, "N"))
+        if (
+            ca_distance > max_ca_ca_distance
+            or ca_distance < min_ca_ca_distance
+            or c_n_distance > max_c_n_distance
+            or c_n_distance < min_c_n_distance
+        ):
+            break_rows.append(
+                {
+                    "left": left_no,
+                    "right": right_no,
+                    "reason": "geometric_break",
+                    "ca_distance": round(ca_distance, 3),
+                    "c_n_distance": round(c_n_distance, 3),
+                }
+            )
+    return {
+        "range_start": start,
+        "range_end": end,
+        "range_length": end - start + 1,
+        "present_residue_count": len(present),
+        "missing_residue_count": len(missing),
+        "missing_residues": missing,
+        "break_count": len(break_rows),
+        "breaks": break_rows,
+        "strictly_filled": len(missing) == 0 and len(break_rows) == 0,
+    }
+
+
+def spatial_gap_status(
+    chain: gemmi.Chain,
+    start: int,
+    end: int,
+    expected_inserted_count: int,
+    *,
+    min_ca_ca_distance: float = 2.8,
+    max_ca_ca_distance: float = 5.0,
+    min_c_n_distance: float = 1.0,
+    max_c_n_distance: float = 2.2,
+) -> Dict[str, object]:
+    left_index: Optional[int] = None
+    right_index: Optional[int] = None
+    residues = list(chain)
+    for idx, residue in enumerate(residues):
+        resno = residue_number(residue)
+        if resno == int(start) and left_index is None:
+            left_index = idx
+            continue
+        if resno == int(end) and left_index is not None:
+            right_index = idx
+            break
+    if left_index is None or right_index is None or right_index <= left_index:
+        return {
+            "range_start": start,
+            "range_end": end,
+            "expected_inserted_count": int(expected_inserted_count),
+            "inserted_between_anchor_count": 0,
+            "missing_residue_count": int(expected_inserted_count),
+            "break_count": 1,
+            "breaks": [{"left": start, "right": end, "reason": "spatial_anchor_pair_not_found"}],
+            "strictly_filled": False,
+            "spatial_gap_mode": True,
+        }
+    between = residues[left_index + 1 : right_index]
+    path = [residues[left_index]] + list(between) + [residues[right_index]]
+    break_rows: List[Dict[str, object]] = []
+    for left, right in zip(path, path[1:]):
+        left_id = residue_id_string(left)
+        right_id = residue_id_string(right)
+        ca_distance = distance(atom_pos(left, "CA"), atom_pos(right, "CA"))
+        c_n_distance = distance(atom_pos(left, "C"), atom_pos(right, "N"))
+        if (
+            ca_distance > max_ca_ca_distance
+            or ca_distance < min_ca_ca_distance
+            or c_n_distance > max_c_n_distance
+            or c_n_distance < min_c_n_distance
+        ):
+            break_rows.append(
+                {
+                    "left": left_id,
+                    "right": right_id,
+                    "reason": "geometric_break",
+                    "ca_distance": round(ca_distance, 3),
+                    "c_n_distance": round(c_n_distance, 3),
+                }
+            )
+    missing_count = max(0, int(expected_inserted_count) - len(between))
+    return {
+        "range_start": start,
+        "range_end": end,
+        "expected_inserted_count": int(expected_inserted_count),
+        "inserted_between_anchor_count": len(between),
+        "inserted_between_anchor_ids": ",".join(residue_id_string(residue) for residue in between),
+        "missing_residue_count": missing_count,
+        "break_count": len(break_rows),
+        "breaks": break_rows,
+        "strictly_filled": missing_count == 0 and len(break_rows) == 0,
+        "spatial_gap_mode": True,
+    }
+
+
+def find_internal_gap(chain: gemmi.Chain, start: int, end: int) -> Optional[Dict[str, object]]:
+    by_no = residue_by_number(chain)
+    present = sorted(no for no in by_no if start - 3 <= no <= end + 3)
+    best: Optional[Dict[str, object]] = None
+    for left_no, right_no in zip(present, present[1:]):
+        missing = [no for no in range(left_no + 1, right_no) if start <= no <= end]
+        if not missing:
+            continue
+        left = by_no.get(left_no)
+        right = by_no.get(right_no)
+        if left is None or right is None:
+            continue
+        row = {
+            "left_residue": left_no,
+            "right_residue": right_no,
+            "missing_residues": missing,
+            "missing_residue_count": len(missing),
+            "left_residue_obj": left,
+            "right_residue_obj": right,
+            "left_index": present.index(left_no),
+            "right_index": None,
+            "ca_distance": round(distance(atom_pos(left, "CA"), atom_pos(right, "CA")), 3),
+            "c_n_distance": round(distance(atom_pos(left, "C"), atom_pos(right, "N")), 3),
+        }
+        overlap_score = len(missing)
+        if best is None or overlap_score > int(best["missing_residue_count"]):
+            best = row
+    if best is None:
+        return None
+    # Need the actual insertion index in current chain order.
+    for idx, residue in enumerate(chain):
+        if residue_number(residue) == int(best["right_residue"]):
+            best["right_index"] = idx
+            break
+    return best if best.get("right_index") is not None else None
+
+
+def find_forced_spatial_gap(
+    chain: gemmi.Chain,
+    start: int,
+    end: int,
+    missing_count: int,
+) -> Optional[Dict[str, object]]:
+    if int(missing_count) <= 0:
+        return None
+    left_index: Optional[int] = None
+    right_index: Optional[int] = None
+    left: Optional[gemmi.Residue] = None
+    right: Optional[gemmi.Residue] = None
+    for idx, residue in enumerate(chain):
+        resno = residue_number(residue)
+        if resno == int(start) and left is None:
+            left_index = idx
+            left = residue
+        if resno == int(end) and left is not None:
+            right_index = idx
+            right = residue
+            break
+    if left is None or right is None or left_index is None or right_index is None:
+        return None
+    insert_ids = synthetic_insertion_ids(int(start), int(missing_count))
+    return {
+        "left_residue": int(start),
+        "right_residue": int(end),
+        "missing_residues": insert_ids,
+        "insert_residue_ids": insert_ids,
+        "missing_residue_count": int(missing_count),
+        "left_residue_obj": left,
+        "right_residue_obj": right,
+        "left_index": int(left_index),
+        "right_index": int(right_index),
+        "spatial_gap_mode": True,
+        "ca_distance": round(distance(atom_pos(left, "CA"), atom_pos(right, "CA")), 3),
+        "c_n_distance": round(distance(atom_pos(left, "C"), atom_pos(right, "N")), 3),
+    }
+
+
+def next_gap_for_args(
+    chain: gemmi.Chain,
+    start: int,
+    end: int,
+    args: argparse.Namespace,
+    *,
+    allow_spatial: bool = True,
+) -> Optional[Dict[str, object]]:
+    gap = find_internal_gap(chain, start, end)
+    if gap is not None:
+        return gap
+    if allow_spatial and bool(args.spatial_gap_mode):
+        return find_forced_spatial_gap(
+            chain,
+            start,
+            end,
+            int(args.forced_missing_residue_count or 0),
+        )
+    return None
+
+
+def prior_fragment_residues_any_chain(
+    prior_model_path: str,
+    candidate: Mapping[str, object],
+    left: gemmi.Residue,
+    right: gemmi.Residue,
+    *,
+    max_anchor_rmsd: float,
+) -> Tuple[List[gemmi.Residue], Dict[str, object]]:
+    if np is None:
+        return [], {"prior_fragment_status": "numpy_unavailable"}
+    if not str(prior_model_path or "").strip() or not Path(prior_model_path).exists():
+        return [], {"prior_fragment_status": "prior_unavailable"}
+    left_no = int(candidate.get("left_residue") or 0)
+    right_no = int(candidate.get("right_residue") or 0)
+    missing_resnos = list(range(left_no + 1, right_no))
+    try:
+        prior = gemmi.read_structure(str(prior_model_path))
+    except Exception as exc:
+        return [], {"prior_fragment_status": "prior_read_failed", "prior_error": str(exc)}
+    best: Optional[Tuple[float, int, str, object, gemmi.Chain]] = None
+    for chain in prior[0]:
+        prior_by_no = residue_by_number(chain)
+        prior_left = prior_by_no.get(left_no)
+        prior_right = prior_by_no.get(right_no)
+        if prior_left is None or prior_right is None:
+            continue
+        if any(resno not in prior_by_no for resno in missing_resnos):
+            continue
+        ref_points = []
+        target_points = []
+        for prior_res, target_res in ((prior_left, left), (prior_right, right)):
+            for atom_name in ("N", "CA", "C", "O"):
+                ref_atom = base.atom_array(prior_res, atom_name)
+                target_atom = base.atom_array(target_res, atom_name)
+                if ref_atom is not None and target_atom is not None:
+                    ref_points.append(ref_atom)
+                    target_points.append(target_atom)
+        transform = base.kabsch_transform(ref_points, target_points)
+        if transform is None:
+            continue
+        rmsd = float(transform["anchor_rmsd"])
+        pairs = int(transform["anchor_pairs"])
+        score = (rmsd, -pairs)
+        if best is None or score < (best[0], -best[1]):
+            best = (rmsd, pairs, str(chain.name).strip(), transform, chain)
+    if best is None:
+        return [], {"prior_fragment_status": "no_prior_chain_with_anchors_and_missing_residues"}
+    rmsd, pairs, chain_name, transform, chain = best
+    if rmsd > max_anchor_rmsd:
+        return [], {
+            "prior_fragment_status": "best_prior_anchor_transform_rmsd_too_high",
+            "prior_chain": chain_name,
+            "prior_anchor_pairs": pairs,
+            "prior_anchor_rmsd": round(rmsd, 4),
+            "max_prior_anchor_rmsd": round(max_anchor_rmsd, 4),
+        }
+    prior_by_no = residue_by_number(chain)
+    residues = [base.copy_transformed_residue(prior_by_no[resno], resno, transform) for resno in missing_resnos]
+    return residues, {
+        "prior_fragment_status": "prior_fragment_transformed_any_chain",
+        "prior_chain": chain_name,
+        "prior_anchor_pairs": pairs,
+        "prior_anchor_rmsd": round(rmsd, 4),
+        "prior_inserted_residue_count": len(residues),
+    }
+
+
+def insert_prior_or_linear(
+    chain: gemmi.Chain,
+    candidate: Mapping[str, object],
+    left: gemmi.Residue,
+    right: gemmi.Residue,
+    args: argparse.Namespace,
+    map_high_confidence: bool,
+) -> Tuple[List[Dict[str, object]], str, Dict[str, object]]:
+    prior_residues, prior_info = prior_fragment_residues_any_chain(
+        args.prior_model_path,
+        candidate,
+        left,
+        right,
+        max_anchor_rmsd=float(args.max_prior_anchor_rmsd),
+    )
+    right_index = int(candidate["right_index"])
+    if prior_residues:
+        for residue in reversed(prior_residues):
+            chain.add_residue(residue, pos=right_index)
+        rows = []
+        for residue in prior_residues:
+            resno = residue_number(residue)
+            ca = atom_pos(residue, "CA")
+            rows.append(
+                {
+                    "residue_number": resno if resno is not None else "",
+                    "residue_name": str(residue.name),
+                    "atom_mode": "prior_fragment_anchor_transformed_any_chain",
+                    "x": round(ca.x, 3) if ca is not None else "",
+                    "y": round(ca.y, 3) if ca is not None else "",
+                    "z": round(ca.z, 3) if ca is not None else "",
+                }
+            )
+        inserted_names = [str(row.get("residue_name", "")).strip().upper() for row in rows]
+        return rows, "prior_fragment_anchor_transform_any_chain", {
+            **prior_info,
+            "sequence_identity_status": "reference_identity_transferred_by_local_anchor_transform",
+            "sequence_identity_resolved": True,
+            "inserted_residue_names": ",".join(inserted_names),
+            "inserted_one_letter_sequence": "".join(AA3_TO_1.get(name, "X") for name in inserted_names),
+            "sequence_guided_sidechain_status": "reference_fragment_full_atoms_transferred",
+            "identity_confidence": "reference_identity_high_if_local_ref_map_compatible",
+        }
+    if not map_high_confidence and not bool(args.allow_low_confidence_linear):
+        return [], "blocked_no_prior_and_map_not_high_confidence", prior_info
+    if str(args.init_mode) == "without_sequence" and bool(args.allow_unknown_identity_backbone):
+        identity_info = unknown_identity_for_gap(candidate)
+    else:
+        identity_info = resolve_gap_sequence_identity(chain, candidate, args.fasta_path)
+    residue_name_by_number = identity_info.get("residue_name_by_number", {})
+    if not bool(identity_info.get("sequence_identity_resolved")) or not isinstance(residue_name_by_number, dict):
+        if str(args.init_mode) == "without_sequence" and bool(args.allow_unknown_identity_backbone):
+            identity_info = unknown_identity_for_gap(candidate)
+            residue_name_by_number = identity_info.get("residue_name_by_number", {})
+        elif not bool(args.disable_sequence_number_fallback):
+            fallback_info = direct_sequence_number_identity_for_gap(candidate, args.fasta_path)
+            if bool(fallback_info.get("sequence_identity_resolved")) and isinstance(
+                fallback_info.get("residue_name_by_number", {}), dict
+            ):
+                identity_info = {
+                    **{k: v for k, v in identity_info.items() if k != "residue_name_by_number"},
+                    **fallback_info,
+                    "anchor_sequence_identity_status": identity_info.get("sequence_identity_status", ""),
+                }
+                residue_name_by_number = identity_info.get("residue_name_by_number", {})
+            else:
+                return [], "blocked_sequence_identity_unresolved_no_polyala_fallback", {
+                    **prior_info,
+                    **{k: v for k, v in identity_info.items() if k != "residue_name_by_number"},
+                    "direct_number_fallback_status": fallback_info.get("sequence_identity_status", ""),
+                    "linear_fallback_used": False,
+                    "polyala_fallback_allowed": False,
+                    "unknown_identity_backbone_allowed": False,
+                }
+        else:
+            return [], "blocked_sequence_identity_unresolved_no_polyala_fallback", {
+                **prior_info,
+                **{k: v for k, v in identity_info.items() if k != "residue_name_by_number"},
+                "linear_fallback_used": False,
+                "polyala_fallback_allowed": False,
+                "unknown_identity_backbone_allowed": False,
+            }
+    typed_name_by_number: Dict[object, str] = {}
+    for key, value in residue_name_by_number.items():
+        text_key = str(key).strip()
+        typed_name_by_number[text_key] = str(value)
+        try:
+            typed_name_by_number[int(text_key)] = str(value)
+        except Exception:
+            pass
+    inserted, path_info = sequence_guided_insert_missing_backbone(chain, candidate, left, right, typed_name_by_number, args)
+    identity_status = str(identity_info.get("sequence_identity_status", ""))
+    for row in inserted:
+        resid = str(row.get("residue_number") or "").strip()
+        row["residue_name"] = typed_name_by_number.get(resid, row.get("residue_name", ""))
+        row["sequence_identity_status"] = identity_status
+        row["sequence_identity_source"] = identity_info.get("fasta_header", "") or identity_info.get("identity_confidence", "")
+    strategy = (
+        "unknown_identity_backbone_gap_fill"
+        if identity_status == "unknown_identity_backbone_only_without_sequence"
+        else "sequence_guided_backbone_cb_gap_fill"
+    )
+    sidechain_status = (
+        "unknown_identity_backbone_only_no_sidechains"
+        if identity_status == "unknown_identity_backbone_only_without_sequence"
+        else "backbone_cb_only_full_rotamer_deferred_to_stage3_or_prior_fragment"
+    )
+    return inserted, strategy, {
+        **prior_info,
+        **{k: v for k, v in identity_info.items() if k != "residue_name_by_number"},
+        **({"linear_path_info": path_info} if path_info else {}),
+        "linear_fallback_used": True,
+        "polyala_fallback_allowed": False,
+        "sequence_guided_identity_used": identity_status != "unknown_identity_backbone_only_without_sequence",
+        "unknown_identity_backbone_allowed": identity_status == "unknown_identity_backbone_only_without_sequence",
+        "sequence_guided_sidechain_status": sidechain_status,
+        "linear_fallback_confidence": (
+            "high_confidence_map_supported"
+            if map_high_confidence
+            else (
+                "low_confidence_unknown_identity_backbone_forced"
+                if identity_status == "unknown_identity_backbone_only_without_sequence"
+                else "low_confidence_sequence_guided_linear_forced"
+            )
+        ),
+    }
+
+
+def confidence_label(support: Mapping[str, object], build_info: Mapping[str, object], args: argparse.Namespace) -> Tuple[bool, str, str]:
+    support_class = str(support.get("map_support_class", ""))
+    full_mean = support.get("path_full_z_mean", "")
+    full_min = support.get("path_full_z_min", "")
+    half_corr = support.get("path_halfmap_value_correlation", "")
+    high = support_class == "path_density_supported"
+    try:
+        if full_mean != "" and float(full_mean) < float(args.min_high_confidence_full_z_mean):
+            high = False
+        if full_min != "" and float(full_min) < float(args.min_high_confidence_full_z_min):
+            high = False
+        if half_corr != "" and float(half_corr) < float(args.min_high_confidence_half_corr):
+            high = False
+    except Exception:
+        high = False
+    if high:
+        return True, "high_confidence_map_supported", "full/half-map path supports inserted backbone"
+    if str(build_info.get("prior_fragment_status", "")).startswith("prior_fragment_transformed"):
+        return False, "low_confidence_reference_guided", "map weak/mixed but local prior anchors support insertion"
+    return False, "low_confidence_linear_or_map_weak", "linear insertion without strong map/ref support"
+
+
+def main() -> int:
+    args = parse_args()
+    output_dir = Path(args.output_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    started_at = datetime.now().isoformat(timespec="seconds")
+    chain_id, start, end = parse_selection(args.selection)
+    structure = gemmi.read_structure(str(args.init_model_path))
+    model = structure[0]
+    chain = target_chain(model, chain_id)
+    if chain is None:
+        summary = {"status": "preflight_blocked", "reason": "target_chain_not_found", "chain_id": chain_id}
+        dump_json(output_dir / "targeted_gap_fill_summary.json", summary)
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
+    gap = next_gap_for_args(chain, start, end, args)
+    if gap is None:
+        summary = {
+            "status": "preflight_blocked",
+            "reason": "no_missing_numbered_or_spatial_gap_between_anchors",
+            "before_range_status": strict_range_status(chain, start, end),
+            "spatial_gap_mode": bool(args.spatial_gap_mode),
+            "forced_missing_residue_count": int(args.forced_missing_residue_count or 0),
+        }
+        dump_json(output_dir / "targeted_gap_fill_summary.json", summary)
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
+    spatial_mode = bool(gap.get("spatial_gap_mode"))
+    before = (
+        spatial_gap_status(chain, start, end, int(gap.get("missing_residue_count") or 0))
+        if spatial_mode
+        else strict_range_status(chain, start, end)
+    )
+    if int(gap.get("missing_residue_count") or 0) > int(args.max_missing_residues):
+        summary = {
+            "status": "preflight_blocked",
+            "reason": "missing_gap_too_long_for_targeted_fill",
+            "gap": {k: v for k, v in gap.items() if not k.endswith("_obj")},
+            "max_missing_residues": int(args.max_missing_residues),
+        }
+        dump_json(output_dir / "targeted_gap_fill_summary.json", summary)
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
+    all_inserted: List[Dict[str, object]] = []
+    gap_attempts: List[Dict[str, object]] = []
+    all_sampling_rows: List[Dict[str, object]] = []
+    strategies: List[str] = []
+    build_infos: List[Mapping[str, object]] = []
+    map_supports: List[Mapping[str, object]] = []
+    spatial_gap_consumed = False
+    for attempt_index in range(1, int(args.max_missing_residues) + 2):
+        gap = next_gap_for_args(chain, start, end, args, allow_spatial=not spatial_gap_consumed)
+        if gap is None:
+            break
+        left = gap["left_residue_obj"]
+        right = gap["right_residue_obj"]
+        support = base.sample_map_support(
+            args.full_map_path,
+            args.half_map1_path,
+            args.half_map2_path,
+            left,
+            right,
+            int(gap["missing_residue_count"]),
+        )
+        for row in support.get("sample_point_rows", []):  # type: ignore[union-attr]
+            row = dict(row)
+            row["gap_attempt_index"] = attempt_index
+            row["left_residue"] = gap.get("left_residue")
+            row["right_residue"] = gap.get("right_residue")
+            all_sampling_rows.append(row)
+        map_high, _, _ = confidence_label(support, {}, args)
+        inserted, strategy, build_info = insert_prior_or_linear(chain, gap, left, right, args, map_high_confidence=map_high)
+        gap_attempts.append(
+            {
+                "gap_attempt_index": attempt_index,
+                "left_residue": gap.get("left_residue"),
+                "right_residue": gap.get("right_residue"),
+                "missing_residues": ",".join(str(v) for v in gap.get("missing_residues", [])),
+                "missing_residue_count": gap.get("missing_residue_count"),
+                "spatial_gap_mode": gap.get("spatial_gap_mode", ""),
+                "ca_distance": gap.get("ca_distance"),
+                "c_n_distance": gap.get("c_n_distance"),
+                "strategy": strategy,
+                "inserted_residue_count": len(inserted),
+                "map_support_class": support.get("map_support_class", ""),
+                "path_full_z_mean": support.get("path_full_z_mean", ""),
+                "path_full_z_min": support.get("path_full_z_min", ""),
+                "path_halfmap_value_correlation": support.get("path_halfmap_value_correlation", ""),
+                "prior_fragment_status": build_info.get("prior_fragment_status", ""),
+                "prior_chain": build_info.get("prior_chain", ""),
+                "prior_anchor_rmsd": build_info.get("prior_anchor_rmsd", ""),
+                "sequence_identity_status": build_info.get("sequence_identity_status", ""),
+                "anchor_sequence_identity_status": build_info.get("anchor_sequence_identity_status", ""),
+                "direct_number_fallback_status": build_info.get("direct_number_fallback_status", ""),
+                "identity_confidence": build_info.get("identity_confidence", ""),
+                "linear_fallback_confidence": build_info.get("linear_fallback_confidence", ""),
+                "sequence_identity_source": build_info.get("fasta_header", ""),
+                "inserted_one_letter_sequence": build_info.get("inserted_one_letter_sequence", ""),
+                "inserted_residue_names": build_info.get("inserted_residue_names", ""),
+                "sequence_guided_sidechain_status": build_info.get("sequence_guided_sidechain_status", ""),
+            }
+        )
+        map_supports.append({k: v for k, v in support.items() if k != "sample_point_rows"})
+        build_infos.append(build_info)
+        strategies.append(strategy)
+        if not inserted:
+            break
+        all_inserted.extend(inserted)
+        if bool(gap.get("spatial_gap_mode")):
+            spatial_gap_consumed = True
+            break
+    write_tsv(
+        output_dir / "local_map_sampling.tsv",
+        all_sampling_rows,
+        ["gap_attempt_index", "left_residue", "right_residue", "point_index", "x", "y", "z", "full_map_z", "half_map1_z", "half_map2_z"],
+    )
+    write_tsv(
+        output_dir / "gap_fill_attempts.tsv",
+        gap_attempts,
+        [
+            "gap_attempt_index",
+            "left_residue",
+            "right_residue",
+            "missing_residues",
+            "missing_residue_count",
+            "spatial_gap_mode",
+            "ca_distance",
+            "c_n_distance",
+            "strategy",
+            "inserted_residue_count",
+            "map_support_class",
+            "path_full_z_mean",
+            "path_full_z_min",
+            "path_halfmap_value_correlation",
+            "prior_fragment_status",
+            "prior_chain",
+            "prior_anchor_rmsd",
+            "sequence_identity_status",
+            "anchor_sequence_identity_status",
+            "direct_number_fallback_status",
+            "identity_confidence",
+            "linear_fallback_confidence",
+            "sequence_identity_source",
+            "inserted_one_letter_sequence",
+            "inserted_residue_names",
+            "sequence_guided_sidechain_status",
+        ],
+    )
+    if not all_inserted:
+        summary = {
+            "status": "preflight_blocked",
+            "reason": "no_gap_insertions_completed",
+            "started_at": started_at,
+            "finished_at": datetime.now().isoformat(timespec="seconds"),
+            "before_range_status": before,
+            "gap_attempts_table": str(output_dir / "gap_fill_attempts.tsv"),
+            "map_supports": map_supports,
+            "build_infos": build_infos,
+        }
+        dump_json(output_dir / "targeted_gap_fill_summary.json", summary)
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
+    after = (
+        spatial_gap_status(chain, start, end, int(args.forced_missing_residue_count or 0))
+        if spatial_mode
+        else strict_range_status(chain, start, end)
+    )
+    outputs = write_structure_outputs_safe(structure, output_dir)
+    any_high = any(str(s.get("map_support_class", "")) == "path_density_supported" for s in map_supports)
+    any_prior = any(str(info.get("prior_fragment_status", "")).startswith("prior_fragment_transformed") for info in build_infos)
+    if any_high and all(str(s.get("map_support_class", "")) != "path_density_weak" for s in map_supports):
+        conf_label, conf_reason = "high_confidence_map_supported", "all inserted gaps have usable map path support"
+    elif any_prior:
+        conf_label, conf_reason = "low_confidence_reference_guided", "one or more insertions relied on local prior anchors with weak/mixed map support"
+    else:
+        conf_label, conf_reason = "low_confidence_linear_or_map_weak", "linear insertion without strong map/ref support"
+    if spatial_mode:
+        coverage_gained = int(after.get("inserted_between_anchor_count") or 0) > int(before.get("inserted_between_anchor_count") or 0)
+    else:
+        coverage_gained = int(after.get("present_residue_count") or 0) > int(before.get("present_residue_count") or 0)
+    truly_filled = bool(after.get("strictly_filled")) and coverage_gained
+    status = "completed_gap_filled" if truly_filled else "completed_but_not_strictly_filled"
+    if not truly_filled:
+        conf_label = "failed_strict_gapfill_qc"
+        conf_reason = "candidate did not increase coverage and remove all local breaks in the selected range"
+    write_tsv(
+        output_dir / "inserted_residues.tsv",
+        all_inserted,
+        ["residue_number", "residue_name", "atom_mode", "sequence_identity_status", "sequence_identity_source", "x", "y", "z"],
+    )
+    summary = {
+        "status": status,
+        "action_name": str(args.action_name),
+        "confidence_label": conf_label,
+        "confidence_reason": conf_reason,
+        "started_at": started_at,
+        "finished_at": datetime.now().isoformat(timespec="seconds"),
+        "coordinate_edit_performed": True,
+        "strict_gap_filled": truly_filled,
+        "spatial_gap_mode": spatial_mode,
+        "forced_missing_residue_count": int(args.forced_missing_residue_count or 0),
+        "selection": str(args.selection),
+        "before_range_status": before,
+        "after_range_status": after,
+        "filled_gap_attempts": [
+            {k: v for k, v in attempt.items() if not k.endswith("_obj")}
+            for attempt in gap_attempts
+        ],
+        "inserted_residue_count": len(all_inserted),
+        "inserted_residues_table": str(output_dir / "inserted_residues.tsv"),
+        "strategy": ";".join(str(s) for s in strategies),
+        "sequence_identity_statuses": ";".join(
+            str(info.get("sequence_identity_status", ""))
+            for info in build_infos
+            if str(info.get("sequence_identity_status", "")).strip()
+        ),
+        "inserted_one_letter_sequences": ";".join(
+            str(info.get("inserted_one_letter_sequence", ""))
+            for info in build_infos
+            if str(info.get("inserted_one_letter_sequence", "")).strip()
+        ),
+        "inserted_residue_names": ";".join(
+            str(info.get("inserted_residue_names", ""))
+            for info in build_infos
+            if str(info.get("inserted_residue_names", "")).strip()
+        ),
+        "sequence_guided_sidechain_statuses": ";".join(
+            str(info.get("sequence_guided_sidechain_status", ""))
+            for info in build_infos
+            if str(info.get("sequence_guided_sidechain_status", "")).strip()
+        ),
+        "gap_attempt_count": len(gap_attempts),
+        "gap_attempts_table": str(output_dir / "gap_fill_attempts.tsv"),
+        "map_supports": map_supports,
+        "local_map_sampling_table": str(output_dir / "local_map_sampling.tsv"),
+        "build_infos": build_infos,
+        **outputs,
+    }
+    dump_json(output_dir / "targeted_gap_fill_summary.json", summary)
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
