@@ -1,0 +1,167 @@
+--- a/mapq/qscores.py
++++ b/mapq/qscores.py
+@@ -3343,16 +3343,17 @@
+                     else :
+                         QT_[tps] = at.Q; QN_[tps] = 1.0
+ 
+-            resQ = resQ / resN
+-            if tp in QNumRes :
+-                QNumRes[tp] += 1.0
+-            else :
+-                QNumRes[tp] = 1.0
+-            if resQ >= expQ :
+-                if tp in QAboveExp :
+-                    QAboveExp[tp] += 1.0
++            if resN > 0 :
++                resQ = resQ / resN
++                if tp in QNumRes :
++                    QNumRes[tp] += 1.0
+                 else :
+-                    QAboveExp[tp] = 1.0
++                    QNumRes[tp] = 1.0
++                if resQ >= expQ :
++                    if tp in QAboveExp :
++                        QAboveExp[tp] += 1.0
++                    else :
++                        QAboveExp[tp] = 1.0
+ 
+ 
+ 
+@@ -3910,12 +3911,18 @@
+ 
+             r.qBB, r.qSC, r.qSugar, r.qResidue = 0, 0, 0, 0
+             if len(r.bbAtoms) > 0 :
+-                r.qBB = numpy.average ( [at.Q for at in r.bbAtoms if at.element.name != "H"] )
++                qsBB = [at.Q for at in r.bbAtoms if (at.element.name != "H" and hasattr(at,'Q'))]
++                if len(qsBB) > 0 :
++                    r.qBB = numpy.average ( qsBB )
+             if len(r.scAtoms) > 0 :
+-                r.qSC = numpy.average ( [at.Q for at in r.scAtoms if at.element.name != "H"] )
++                qsSC = [at.Q for at in r.scAtoms if (at.element.name != "H" and hasattr(at,'Q'))]
++                if len(qsSC) > 0 :
++                    r.qSC = numpy.average ( qsSC )
+             if len(r.sugarAtoms) > 0 :
+-                r.qSugar = numpy.average ( [at.Q for at in r.sugarAtoms if at.element.name != "H"] )
+-            r.qResidue = numpy.average ( [at.Q for at in r.atoms if at.element.name != "H"] )
++                qsSugar = [at.Q for at in r.sugarAtoms if (at.element.name != "H" and hasattr(at,'Q'))]
++                if len(qsSugar) > 0 :
++                    r.qSugar = numpy.average ( qsSugar )
++            r.qResidue = numpy.average ( [at.Q for at in r.atoms if (at.element.name != "H" and hasattr(at,'Q'))] )
+ 
+             Qs.append ( [r.qBB, r.qSC, r.Q, r.qSugar] )
+ 
+@@ -3944,8 +3951,16 @@
+                 if j >= 0 and j < len(A) :
+                     sum += A[j][ind]
+                     n += 1.0
++            if n == 0 :
++                return float('nan')
+             return sum/n
+ 
++        def F ( value, default=float('nan') ) :
++            try :
++                return float(value)
++            except :
++                return default
++
+ 
+         last_i = None
+         for i, r in enumerate ( ress ) :
+@@ -3960,46 +3975,46 @@
+                     # fill gaps
+                     if r.isNA :
+                         fp.write ( "%s\t%s\t%d\t" % (r.id.chainId, "", ii ) )
+-                        fp.write ( "\t\t\t\t%f\t%f\t%f\t\t" % (expQ,lowQ,highQ) ) # avgQrna
+-                        fp.write ( "\t\t\t\t%f\t\t" % (expQ) )
+-                        fp.write ( "\t\t\t\t%f\t\t" % (expQ) )
+-                        fp.write ( "\t\t\t\t%f\t\t" % (expQ) )
+-                        fp.write ( "\t\t\t\t%f\n" % (expQ) )
++                        fp.write ( "\t\t\t\t%f\t%f\t%f\t\t" % (F(expQ), F(lowQ), F(highQ)) ) # avgQrna
++                        fp.write ( "\t\t\t\t%f\t\t" % (F(expQ)) )
++                        fp.write ( "\t\t\t\t%f\t\t" % (F(expQ)) )
++                        fp.write ( "\t\t\t\t%f\t\t" % (F(expQ)) )
++                        fp.write ( "\t\t\t\t%f\n" % (F(expQ)) )
+                     else :
+-                        fp.write ( "%s\t%s\t%d\t\t\t\t%f\t%f\t%f\t\t" % (r.id.chainId, "", ii, expQ,lowQ,highQ ) )
+-                        fp.write ( "\t\t\t%f\t\t" % (expQ) )
+-                        fp.write ( "\t\t\t%f\t\t" % (expQ) ) # avgQprot
+-                        fp.write ( "\t\t\t%f\t\t" % (expQ) )
+-                        fp.write ( "\t\t\t%f\n" % (expQ) )
++                        fp.write ( "%s\t%s\t%d\t\t\t\t%f\t%f\t%f\t\t" % (r.id.chainId, "", ii, F(expQ), F(lowQ), F(highQ) ) )
++                        fp.write ( "\t\t\t%f\t\t" % (F(expQ)) )
++                        fp.write ( "\t\t\t%f\t\t" % (F(expQ)) ) # avgQprot
++                        fp.write ( "\t\t\t%f\t\t" % (F(expQ)) )
++                        fp.write ( "\t\t\t%f\n" % (F(expQ)) )
+                     ii += 1
+ 
+             if r.isNA :
+                 fp.write ( "%s\t%s\t%d\t" % (r.id.chainId, r.type, r.id.position) )
+-                fp.write ( "%f\t%f\t%f\t%f\t%f\t%f\t%f\t\t" % (r.qBB, r.qSugar, r.qSC, r.Q, expQ,lowQ,highQ ) )
+-                fp.write ( "%f\t%f\t%f\t%f\t%f\t\t" % (N(Qs,i,0,1), N(Qs,i,3,1), N(Qs,i,1,1), N(Qs,i,2,1), expQ ) )
+-                fp.write ( "%f\t%f\t%f\t%f\t%f\t\t" % (N(Qs,i,0,2), N(Qs,i,3,2), N(Qs,i,1,2), N(Qs,i,2,2), expQ ) )
+-                fp.write ( "%f\t%f\t%f\t%f\t%f\t\t" % (N(Qs,i,0,3), N(Qs,i,3,3), N(Qs,i,1,3), N(Qs,i,2,3), expQ ) )
+-                fp.write ( "%f\t%f\t%f\t%f\t%f\n" % (N(Qs,i,0,5), N(Qs,i,3,5), N(Qs,i,1,5), N(Qs,i,2,5), expQ ) )
++                fp.write ( "%f\t%f\t%f\t%f\t%f\t%f\t%f\t\t" % (F(r.qBB), F(r.qSugar), F(r.qSC), F(r.Q), F(expQ), F(lowQ), F(highQ) ) )
++                fp.write ( "%f\t%f\t%f\t%f\t%f\t\t" % (F(N(Qs,i,0,1)), F(N(Qs,i,3,1)), F(N(Qs,i,1,1)), F(N(Qs,i,2,1)), F(expQ) ) )
++                fp.write ( "%f\t%f\t%f\t%f\t%f\t\t" % (F(N(Qs,i,0,2)), F(N(Qs,i,3,2)), F(N(Qs,i,1,2)), F(N(Qs,i,2,2)), F(expQ) ) )
++                fp.write ( "%f\t%f\t%f\t%f\t%f\t\t" % (F(N(Qs,i,0,3)), F(N(Qs,i,3,3)), F(N(Qs,i,1,3)), F(N(Qs,i,2,3)), F(expQ) ) )
++                fp.write ( "%f\t%f\t%f\t%f\t%f\n" % (F(N(Qs,i,0,5)), F(N(Qs,i,3,5)), F(N(Qs,i,1,5)), F(N(Qs,i,2,5)), F(expQ) ) )
+             elif r.isProt :
+                 if len(r.scAtoms) > 0 :
+                     #print r.qBB, r.qSC, r.Q, expQ
+-                    fp.write ( "%s\t%s\t%d\t%f\t%f\t%f\t%f\t%f\t%f\t\t" % (r.id.chainId, r.type, r.id.position, r.qBB, r.qSC, r.Q, expQ,lowQ,highQ ) )
+-                    fp.write ( "%f\t%f\t%f\t%f\t\t" % (N(Qs,i,0,1), N(Qs,i,1,1), N(Qs,i,2,1), expQ ) )
+-                    fp.write ( "%f\t%f\t%f\t%f\t\t" % (N(Qs,i,0,2), N(Qs,i,1,2), N(Qs,i,2,2), expQ ) )
+-                    fp.write ( "%f\t%f\t%f\t%f\t\t" % (N(Qs,i,0,3), N(Qs,i,1,3), N(Qs,i,2,3), expQ ) )
+-                    fp.write ( "%f\t%f\t%f\t%f\n" % (N(Qs,i,0,5), N(Qs,i,1,5), N(Qs,i,2,5), expQ ) )
++                    fp.write ( "%s\t%s\t%d\t%f\t%f\t%f\t%f\t%f\t%f\t\t" % (r.id.chainId, r.type, r.id.position, F(r.qBB), F(r.qSC), F(r.Q), F(expQ), F(lowQ), F(highQ) ) )
++                    fp.write ( "%f\t%f\t%f\t%f\t\t" % (F(N(Qs,i,0,1)), F(N(Qs,i,1,1)), F(N(Qs,i,2,1)), F(expQ) ) )
++                    fp.write ( "%f\t%f\t%f\t%f\t\t" % (F(N(Qs,i,0,2)), F(N(Qs,i,1,2)), F(N(Qs,i,2,2)), F(expQ) ) )
++                    fp.write ( "%f\t%f\t%f\t%f\t\t" % (F(N(Qs,i,0,3)), F(N(Qs,i,1,3)), F(N(Qs,i,2,3)), F(expQ) ) )
++                    fp.write ( "%f\t%f\t%f\t%f\n" % (F(N(Qs,i,0,5)), F(N(Qs,i,1,5)), F(N(Qs,i,2,5)), F(expQ) ) )
+                 else :
+-                    fp.write ( "%s\t%s\t%d\t%f\t\t%f\t%f\t%f\t%f\t\t" % (r.id.chainId, r.type, r.id.position, r.qBB, r.Q, expQ, lowQ, highQ ) )
+-                    fp.write ( "%f\t\t%f\t%f\t\t" % (N(Qs,i,0,1), N(Qs,i,2,1), expQ ) )
+-                    fp.write ( "%f\t\t%f\t%f\t\t" % (N(Qs,i,0,2), N(Qs,i,2,2), expQ ) )
+-                    fp.write ( "%f\t\t%f\t%f\t\t" % (N(Qs,i,0,3), N(Qs,i,2,3), expQ ) )
+-                    fp.write ( "%f\t\t%f\t%f\n" % (N(Qs,i,0,5), N(Qs,i,2,5), expQ ) )
++                    fp.write ( "%s\t%s\t%d\t%f\t\t%f\t%f\t%f\t%f\t\t" % (r.id.chainId, r.type, r.id.position, F(r.qBB), F(r.Q), F(expQ), F(lowQ), F(highQ) ) )
++                    fp.write ( "%f\t\t%f\t%f\t\t" % (F(N(Qs,i,0,1)), F(N(Qs,i,2,1)), F(expQ) ) )
++                    fp.write ( "%f\t\t%f\t%f\t\t" % (F(N(Qs,i,0,2)), F(N(Qs,i,2,2)), F(expQ) ) )
++                    fp.write ( "%f\t\t%f\t%f\t\t" % (F(N(Qs,i,0,3)), F(N(Qs,i,2,3)), F(expQ) ) )
++                    fp.write ( "%f\t\t%f\t%f\n" % (F(N(Qs,i,0,5)), F(N(Qs,i,2,5)), F(expQ) ) )
+             elif r.type.upper() in chargedIons :
+-                fp.write ( "%s\t%s\t%d\t\t\t%f\t%f\t%f\t%f\n" % (r.id.chainId, r.type, r.id.position, r.Q, expQ, lowQ, highQ) ) # avgQIon
++                fp.write ( "%s\t%s\t%d\t\t\t%f\t%f\t%f\t%f\n" % (r.id.chainId, r.type, r.id.position, F(r.Q), F(expQ), F(lowQ), F(highQ)) ) # avgQIon
+             elif r.type.upper() == "HOH" :
+-                fp.write ( "%s\t%s\t%d\t\t\t%f\t%f\t%f\t%f\n" % (r.id.chainId, r.type, r.id.position, r.Q, expQ, lowQ, highQ) ) # avgQWater
++                fp.write ( "%s\t%s\t%d\t\t\t%f\t%f\t%f\t%f\n" % (r.id.chainId, r.type, r.id.position, F(r.Q), F(expQ), F(lowQ), F(highQ)) ) # avgQWater
+             else :
+-                fp.write ( "%s\t%s\t%d\t\t\t%f\t%f\t%f\t%f\n" % (r.id.chainId, r.type, r.id.position, r.Q, expQ, lowQ, highQ) ) # avgQprot
++                fp.write ( "%s\t%s\t%d\t\t\t%f\t%f\t%f\t%f\n" % (r.id.chainId, r.type, r.id.position, F(r.Q), F(expQ), F(lowQ), F(highQ)) ) # avgQprot
+ 
+             last_i = r.id.position
+ 
+@@ -4218,13 +4233,19 @@
+     r.Q = numpy.average ( qs )
+ 
+     if len(r.bbAtoms) > 0 :
+-        r.qBB = numpy.average ( [at.Q for at in r.bbAtoms if at.element.name != "H"] )
++        qsBB = [at.Q for at in r.bbAtoms if (at.element.name != "H" and hasattr(at,'Q'))]
++        if len(qsBB) > 0 :
++            r.qBB = numpy.average ( qsBB )
+ 
+     if len(r.scAtoms) > 0 :
+-        r.qSC = numpy.average ( [at.Q for at in r.scAtoms if at.element.name != "H"] )
++        qsSC = [at.Q for at in r.scAtoms if (at.element.name != "H" and hasattr(at,'Q'))]
++        if len(qsSC) > 0 :
++            r.qSC = numpy.average ( qsSC )
+ 
+     if len(r.sugarAtoms) > 0 :
+-        r.qSugar = numpy.average ( [at.Q for at in r.sugarAtoms if at.element.name != "H"] )
++        qsSugar = [at.Q for at in r.sugarAtoms if (at.element.name != "H" and hasattr(at,'Q'))]
++        if len(qsSugar) > 0 :
++            r.qSugar = numpy.average ( qsSugar )
+ 
+     r.qResidue = r.Q
+ 

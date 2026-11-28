@@ -25,6 +25,8 @@ If compute nodes cannot access PyPI, download the wheels **on a compatible Linux
 
 ## 2. Install external tools once per site
 
+Follow the [native installation recipe](site-setup/README.md) for exact MapQ and Xmipp source revisions, the MapQ reporting patch, build settings and integrity checks.
+
 The repository provides the CryoForge drivers, support source archive and registries, three trained checkpoints, case input checks, stage scripts, collector and QC viewer. **It does not redistribute the following vendor tools or grant their licenses.** Install as an authorized user under the vendor terms; a site installation shared read-only by users is sufficient.
 
 | Site setting | Install and verify |

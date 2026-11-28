@@ -48,6 +48,8 @@ If compute nodes cannot access PyPI, download the wheels \textbf{on a compatible
 \clearpage
 \section{Install external tools once per site}
 
+Follow \path{deployment/rescue-v1/site-setup/README.md} in this checkout for the exact native source revisions and build commands. In particular, apply the supplied MapQ report-writer patch to the pinned upstream revision and verify its checksum before installing it in Chimera. The guide also identifies the Bsoft version and the three Xmipp source revisions used by the reference backend.
+
 The repository provides the CryoForge drivers, support source archive and registries, three trained checkpoints, case input checks, stage scripts, collector and QC viewer. \textbf{It does not redistribute the following vendor tools or grant their licenses.} Install as an authorized user under the vendor terms; a site installation shared read-only by users is sufficient.
 
 \par\noindent\textbf{\texttt{python}}. Absolute path to the scientific virtual environment's \textbf{bin/python}, not the environment directory.
