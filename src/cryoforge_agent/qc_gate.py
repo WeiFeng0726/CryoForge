@@ -1,29 +1,11 @@
 ﻿from __future__ import annotations
 
 from dataclasses import dataclass, asdict
-from pathlib import Path
 import json
 from typing import Mapping, Sequence
 
-from .stage_policy import action_kind
+from .stage_policy import CONFIG_DIR, action_kind
 
-
-PACKAGE_ROOT = Path(__file__).resolve().parents[1]
-REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
-def _config_dir() -> Path:
-    candidates = [
-        REPO_ROOT / "configs",
-        PACKAGE_ROOT / "configs",
-    ]
-    for candidate in candidates:
-        if (candidate / "qc_gate_policy.json").exists():
-            return candidate
-    return candidates[0]
-
-
-CONFIG_DIR = _config_dir()
 QC_GATE_POLICY = json.loads((CONFIG_DIR / "qc_gate_policy.json").read_text(encoding="utf-8"))
 
 POLICY_VERSION = str(QC_GATE_POLICY["qc_gate_policy_version"])

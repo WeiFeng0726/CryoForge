@@ -17,3 +17,6 @@ dependencies = []
 where = ["src"]
 include = ["cryoforge_agent*"]
 
+[tool.setuptools.data-files]
+"share/cryoforge-agent/configs" = ["configs/*.json"]
+

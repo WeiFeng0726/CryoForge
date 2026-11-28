@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 from pathlib import Path
+from importlib.metadata import PackageNotFoundError, distribution
 import json
 from typing import Dict, Mapping
 
@@ -10,6 +11,16 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _config_dir() -> Path:
+    # Wheels install the checked-in JSON as distribution data, not Python modules.
+    if PACKAGE_ROOT.name != "src":
+        try:
+            dist = distribution("cryoforge-agent")
+        except PackageNotFoundError:
+            dist = None
+        if dist:
+            for entry in dist.files or ():
+                if entry.parts[-4:] == ("share", "cryoforge-agent", "configs", "stage_policy.json"):
+                    return Path(dist.locate_file(entry)).resolve().parent
     candidates = [
         REPO_ROOT / "configs",
         PACKAGE_ROOT / "configs",
