@@ -1,5 +1,9 @@
 # CryoForge
 
+## Install and run the 9W9H example
+
+Start with the **[Linux/Slurm installation and repair guide](https://github.com/WeiFeng0726/CryoForge/blob/private-sync/9w9h-workstation-20261128/deployment/rescue-v1/INSTALL.md)** or the [English user manual (PDF)](https://github.com/WeiFeng0726/CryoForge/blob/private-sync/9w9h-workstation-20261128/examples/9W9H/CryoForge_User_Manual.pdf). The guide specifies the deployment branch to clone, separately licensed software, checked inputs, the single-case repair command and how to retrieve the resulting model and QC. Installing only the policy package on the default branch does not run this example.
+
 **CryoForge is an evidence-gated local repair framework for cryo-EM initial atomic models.**
 
 CryoForge is designed for the stage after an initial model has been generated or
