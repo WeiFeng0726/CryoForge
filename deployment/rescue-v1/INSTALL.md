@@ -15,6 +15,7 @@ export WORK="$HOME/cryoforge-9w9h"
 mkdir "$WORK"
 python3.10 -m venv "$WORK/venv"
 export PY="$WORK/venv/bin/python"
+export PATH="$WORK/venv/bin:$PATH"
 "$PY" -m pip install --upgrade pip
 "$PY" -m pip install -r "$DEP/requirements-linux.txt"
 "$PY" -m pip install "$REPO"
@@ -66,7 +67,7 @@ The first command with `--fetch` downloads the full map and both half maps from 
 ```bash
 cd "$REPO"
 export RUN="$WORK/run-01"     # must NOT exist; do not mkdir it
-job=$(sbatch --parsable --account=YOUR_ACCOUNT --partition=YOUR_CPU_PARTITION \
+job=$(sbatch --parsable --export=ALL --account=YOUR_ACCOUNT --partition=YOUR_CPU_PARTITION \
   --output="$WORK/9W9H-%j.log" "$DEP/tutorial.sbatch" \
   "$WORK/site.json" "$RUN" "$WORK/maps" "$WORK/priors")
 job=${job%%;*}
