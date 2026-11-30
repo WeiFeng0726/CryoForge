@@ -1,7 +1,0 @@
-close session
-open "D:\Project\cw\hrm\cryoem_reports\cryoforge_expert_report_prototype_20260702\samples\EMD_16389__PDB_8c29__cryoatom_with_sequence\structures\cryoforge_final.cif"
-color #1 #59A14F
-cartoon #1
-style #1 stick
-set bgColor white
-view #1

@@ -1,4 +1,0 @@
-metric	before	after	delta	interpretation
-gap length	13	13	0	Long gap retained because support was insufficient for safe automatic completion.
-local support below cutoff	12/13 residues	12/13 residues	0	Weak/discontinuous density boundary dominates the decision.
-post hoc reference support in gap	0/13	0/13	0	Post hoc audit annotation only; not runtime evidence.

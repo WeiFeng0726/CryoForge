@@ -1,2 +1,0 @@
-trajectory_id	region_id	stage	selected_action	action_source	outcome	confidence	why	rollback
-7b7u_stage1_weak_density_long_gap_stop	EMD_12087__PDB_7b7u__with_sequence__Aa__GAPINSERT_3_1265_1277	Stage1	no_safe_edit_passed_qc	safety_gate	data_limited_stop	high	12/13 target residues were below the local density support cutoff; no deposited-reference support in gap in post hoc audit.	not_applicable

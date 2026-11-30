@@ -1,5 +1,0 @@
-metric	before	after	delta	interpretation
-Stage1 auto-delete fragments	CryoAtom init	23	23	Fragments judged clearly overbuilt/unsupported were removed by the Stage1 scope gate.
-Stage1 scope-review fragments	ambiguous fragments	13	13	Ambiguous fragments are exposed to the expert rather than silently deleted.
-Stage2 reroute/window-expand signals	191	191	0 promoted automatically	These are not accepted Stage2 failures; they indicate the local Stage2 action family is insufficient.
-Stage3 accepted patches	local side-chain/detail defects	2	2	Accepted patches were promoted to the final Stage3 combo; protected model retained elsewhere.

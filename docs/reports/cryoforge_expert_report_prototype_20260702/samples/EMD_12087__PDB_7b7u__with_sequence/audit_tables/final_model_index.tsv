@@ -1,5 +1,0 @@
-model_role	path	runtime_or_posthoc
-initial_model	structures/initial_model.cif	runtime input
-stage1_model	structures/stage1_model.cif	runtime output
-gold_audit_model	structures/gold_posthoc_audit.cif	post hoc benchmark only
-map_reference	D:\Project\cw\hrm\figures\part2_stage_case\operation_examples\sample_7b7u_with_sequence\map.mrc	external local path, not copied because of size

@@ -1,3 +1,0 @@
-trajectory_id	region_id	stage	selected_action	action_source	outcome	confidence	why	rollback
-8c29_stage1_overbuild_subtraction	aggregate_overbuilt_scope_cleanup	Stage1	conservative_overbuilt_segment_subtraction	rule_gate	accepted	high	Deleted short/extra fragments while preserving or improving mean local map support.	no
-8c29_scope_review	scope_review_fragments	Stage4	keep_uncertain_or_manual_review	safety_gate	manual_review	moderate	Ambiguous scope-expanded fragments were not automatically deleted.	not_applicable

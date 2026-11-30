@@ -1,5 +1,0 @@
-sample_id	init_mode	mean_q_score	mean_fsc_q	qscore_reliability_flag	fscq_reliability_flag	fscq_usable_flag	pred_residue_count	pred_chain_count	geometry_outlier_count	clash_count	chain_break_count	severe_error_residue_count
-demo_entry_001	with_sequence	0.58	0.42	ok	ok	true	1820	4	12	38	3	41
-demo_entry_002	without_sequence	0.44	0.31	ok	ok	true	960	9	27	65	18	118
-demo_entry_003	with_sequence	0.66	0.51	ok	ok	true	1120	2	8	20	0	16
-demo_entry_004	with_sequence	0.29	0.18	ok	ok	true	740	3	6	12	0	84

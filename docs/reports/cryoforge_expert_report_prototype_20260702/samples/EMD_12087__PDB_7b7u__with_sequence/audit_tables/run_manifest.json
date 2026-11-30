@@ -1,8 +1,0 @@
-{
-  "sample_mode_id": "EMD_12087__PDB_7b7u__with_sequence",
-  "generated_at": "2026-07-02T21:09:00",
-  "report_mode": "expert_review_boundary_case",
-  "runtime_gold_usage": "forbidden",
-  "post_hoc_gold_display": "enabled_for_this_prototype_only",
-  "large_map_file_policy": "map is referenced by local path in ChimeraX session, not copied into report package"
-}
