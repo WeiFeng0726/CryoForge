@@ -1,8 +1,11 @@
 # CryoForge
 
-## Install and run the 9W9H example
+## Download and install
 
-Start with the **[Linux/Slurm installation and repair guide](https://github.com/WeiFeng0726/CryoForge/blob/private-sync/9w9h-workstation-20261128/deployment/rescue-v1/INSTALL.md)** or the [English user manual (PDF)](https://github.com/WeiFeng0726/CryoForge/blob/private-sync/9w9h-workstation-20261128/examples/9W9H/CryoForge_User_Manual.pdf). The guide specifies the deployment branch to clone, separately licensed software, checked inputs, the single-case repair command and how to retrieve the resulting model and QC. Installing only the policy package on the default branch does not run this example.
+- **Local Linux or Windows with WSL2:** [Download the workstation installation ZIP](https://github.com/WeiFeng0726/CryoForge/archive/refs/heads/download/workstation-20261130.zip), then follow the [local installation and 9W9H guide](https://github.com/WeiFeng0726/CryoForge/blob/download/workstation-20261130/deployment/rescue-v1/LOCAL-INSTALL.md). Sign in with access to this private repository.
+- **Managed Slurm site:** follow the [cluster installation guide](https://github.com/WeiFeng0726/CryoForge/blob/private-sync/9w9h-workstation-20261128/deployment/rescue-v1/INSTALL.md) or the [illustrated cluster manual](https://github.com/WeiFeng0726/CryoForge/blob/private-sync/9w9h-workstation-20261128/examples/9W9H/CryoForge_User_Manual.pdf).
+
+Native tools such as Phenix are installed separately. The workstation preview does not dispatch a scientific repair, and installation smoke tests are not proof that 9W9H ran to a new QC-verified final model.
 
 **CryoForge is an evidence-gated local repair framework for cryo-EM initial atomic models.**
 
