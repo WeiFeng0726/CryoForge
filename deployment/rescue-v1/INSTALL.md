@@ -1,5 +1,8 @@
 # Install CryoForge and repair 9W9H
 
+For a local Linux or WSL2 computer without Slurm, use the
+[workstation installation guide](LOCAL-INSTALL.md).
+
 This is the **existing-model, single-case** rescue-v1 example. Use a Linux x86-64 Slurm site with shared storage. It runs on CPUs; it does not require a ModelAngelo rebuild, a GPU, an LLM API key, archived repair results, or access to the developers' filesystem. The optional workstation web form is not the compute backend.
 
 ## 1. Get the software and make a new environment
@@ -67,7 +70,7 @@ The first command with `--fetch` downloads the full map and both half maps from 
 ```bash
 cd "$REPO"
 export RUN="$WORK/run-01"     # must NOT exist; do not mkdir it
-job=$(sbatch --parsable --export=ALL --account=YOUR_ACCOUNT --partition=YOUR_CPU_PARTITION \
+job=$(sbatch --parsable --export=ALL,CF_BOOTSTRAP_PYTHON="$PY" --account=YOUR_ACCOUNT --partition=YOUR_CPU_PARTITION \
   --output="$WORK/9W9H-%j.log" "$DEP/tutorial.sbatch" \
   "$WORK/site.json" "$RUN" "$WORK/maps" "$WORK/priors")
 job=${job%%;*}

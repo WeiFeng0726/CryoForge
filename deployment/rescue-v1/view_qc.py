@@ -42,7 +42,7 @@ def report(archive, dest, expected_job):
     links=''.join(f'<li><a href="{escape(n)}">{escape(n)}</a></li>' for n in sorted(blobs) if n.startswith('qc/'))
     html=f'''<!doctype html><html lang="en"><meta charset="utf-8"><title>9W9H | Final QC</title>
 <style>body{{max-width:54rem;margin:3rem auto;font:16px/1.55 system-ui;color:#20313b;padding:0 1rem}}td,th{{padding:.3rem 1rem .3rem 0;text-align:left}}code{{overflow-wrap:anywhere}}a{{color:#125c83}}</style>
-<h1>9W9H | Final model and QC</h1><p>Slurm job {escape(str(expected_job))}. Five phase groups completed.</p>
+<h1>9W9H | Final model and QC</h1><p>{'Local run' if str(expected_job).startswith('local-') else 'Slurm job'} {escape(str(expected_job))}. Five phase groups completed.</p>
 <p><a download href="final.cif">Download final coordinates (mmCIF)</a> &middot; <a href="SHA256SUMS">Checksums</a></p>
 <p>Final model SHA-256: <code>{ledger["final.cif"]}</code></p>
 <h2>Final validation</h2><p>Q-score: {escape(str(qv))} &nbsp; Clashscore: {escape(str(cs[0]))}</p>
@@ -55,4 +55,6 @@ def report(archive, dest, expected_job):
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('archive',type=Path);p.add_argument('new_directory',type=Path)
-    p.add_argument('--job',required=True,type=int);a=p.parse_args();report(a.archive,a.new_directory,a.job)
+    p.add_argument('--job',required=True);a=p.parse_args()
+    if not re.fullmatch(r'[0-9]+|local-[0-9a-f]{12}',a.job):p.error('Expected a Slurm job number or a local run ID.')
+    report(a.archive,a.new_directory,a.job)

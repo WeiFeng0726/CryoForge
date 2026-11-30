@@ -65,8 +65,19 @@ def priors(cache,fetch):
         if sha(p)!=digest:raise ValueError('Wrong sequence prior: '+name)
         result[str(p)]=digest
     return result
+
+def adapt_template(name, contents, root, python):
+    if name=='cpu_batch18.py':
+        contents=contents.replace(b'from preflight18 import run',b'from tutorial_preflight import run')
+        contents=contents.replace(b"job=os.environ['SLURM_JOB_ID']",b"job=__import__('allocate_check').worker_id()")
+    contents=contents.replace(b"not os.getenv('SLURM_JOB_ID') or not socket.gethostname().startswith('cnode')",
+                              b"not __import__('allocate_check').tutorial_worker()")
+    if name=='common_case.sh':
+        contents=contents.split(b'require_cnode() {')[0]+f'require_cnode() {{ "{python}" "{root}/allocate_check.py" >/dev/null; }}\n'.encode()
+    return contents
+
 def deploy(root,c,programs,maps,afcache):
-    if not load('allocation',HERE/'allocate_check.py').allocated_node():raise ValueError('Submit via Slurm, not a login node')
+    job=load('allocation',HERE/'allocate_check.py').worker_id()
     if root.exists() or root.parent.resolve()!=root.parent:raise ValueError('Run root must be new and have an existing physical parent')
     for p in (HERE,EX,maps,afcache):
         if root==p or root in p.parents or p in root.parents:raise ValueError('Keep installation, inputs and run root separate')
@@ -101,11 +112,7 @@ def deploy(root,c,programs,maps,afcache):
         return p.read_bytes()
     for p in sorted((HERE/'templates').rglob('*.in')):
         rel=p.relative_to(HERE/'templates').with_suffix('');b=render(original(p))
-        if rel.name=='cpu_batch18.py':b=b.replace(b'from preflight18 import run',b'from tutorial_preflight import run')
-        b=b.replace(b"not socket.gethostname().startswith('cnode')",b"not __import__('allocate_check').allocated_node()")
-        if rel.name=='common_case.sh':
-            b=b.split(b'require_cnode() {')[0]+f'require_cnode() {{ "{c["python"]}" "{root}/allocate_check.py"; }}\n'.encode()
-        put(root/rel,b)
+        put(root/rel,adapt_template(rel.name,b,root,c['python']))
     for n in ('tutorial_preflight.py','allocate_check.py'):put(root/n,(HERE/n).read_bytes())
     for s in (0,2,3):
         if s==0:dest=data/'models/stage0_safety_weighted_q_20260607'
@@ -157,7 +164,7 @@ unset PYTHONHOME
     save(root/'ARCHIVED_SOURCE_LOCK.json',dict(branch=branch,external=ext,resources=resources,input_files=inputs))
     save(root/'ADAPTER_SOURCE_LOCK.json',{p.name:sha(p) for p in root.glob('*.py')})
     save(root/'RESCUE_SOURCE_LOCK.json',{**ext,**{str(root/k):h for k,h in {**branch,**inputs}.items()}})
-    save(root/'SUBMISSION.json',dict(case='9W9H',job=os.environ['SLURM_JOB_ID'],source_sha256=sha(root/'ARCHIVED_SOURCE_LOCK.json'),adapter_sha256=sha(root/'ADAPTER_SOURCE_LOCK.json')))
+    save(root/'SUBMISSION.json',dict(case='9W9H',job=job,source_sha256=sha(root/'ARCHIVED_SOURCE_LOCK.json'),adapter_sha256=sha(root/'ADAPTER_SOURCE_LOCK.json')))
     print('Prepared one new 9W9H run:',root,flush=True)
 
 if __name__=='__main__':

@@ -1,12 +1,13 @@
 # CryoForge
 
-## Start here: install and run 9W9H
+## Download and install CryoForge
 
-For a real repair from the original model and experimental maps, follow the
-[Linux/Slurm installation and run guide](deployment/rescue-v1/INSTALL.md) or the
-[illustrated user manual (PDF)](examples/9W9H/CryoForge_User_Manual.pdf).
-The procedure produces a new job, independent QC records and downloadable mmCIF coordinates.
-Installing only the Python policy package or starting the workstation preview does not run a repair.
+- **Local Linux / Windows with WSL2:** [Download the installation ZIP](https://github.com/WeiFeng0726/CryoForge/archive/refs/heads/download/workstation-20261130.zip) and follow the [workstation installation and 9W9H guide](deployment/rescue-v1/LOCAL-INSTALL.md).
+- **Managed Slurm site:** follow the [Linux/Slurm installation and run guide](deployment/rescue-v1/INSTALL.md) or the [illustrated cluster manual (PDF)](examples/9W9H/CryoForge_User_Manual.pdf).
+
+GitHub access and separate installation of native tools are required. The
+workstation preview does not dispatch repairs. A successful repair produces a
+new run archive, QC receipts and downloadable mmCIF coordinates.
 
 For a completed run, see the optional
 [whole-model review and expert report](workstation/README.md#optional-whole-model-review).

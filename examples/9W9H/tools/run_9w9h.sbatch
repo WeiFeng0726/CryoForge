@@ -4,10 +4,10 @@ set -euo pipefail
 : "${RUN_ROOT:?Set RUN_ROOT to the newly provisioned job directory}"
 : "${TUTORIAL_DIR:?Set TUTORIAL_DIR to the extracted manual directory}"
 : "${CF_PYTHON:?Set CF_PYTHON to the absolute runtime Python executable}"
-: "${SLURM_JOB_ID:?Submit via Slurm; do not execute on the login node}"
 cd -P -- "$RUN_ROOT"
 root="$PWD"
 helper="$TUTORIAL_DIR/tools/case9w9h.py"
+job_id=$("$CF_PYTHON" "$root/allocate_check.py")
 sample="samples/EMD_65777__PDB_9w9h"
 idx=$("$CF_PYTHON" - <<'PY'
 import hashlib, json, pathlib
@@ -36,7 +36,7 @@ PY
 [[ ! -e case_status/9W9H && ! -e "$sample/runtime_inputs" && ! -e "$sample/cryoforge_v1_runtime" ]] || {
     echo "Existing case state: do not submit twice or clear previous results." >&2; exit 1; }
 mkdir -- .tutorial-9W9H-job
-printf '%s\n' "$SLURM_JOB_ID" > .tutorial-9W9H-job/job-id
+printf '%s\n' "$job_id" > .tutorial-9W9H-job/job-id
 for group in initial_qc stage1 connectivity_rescue stage23 rescue_final; do
     "$CF_PYTHON" -B "$root/cpu_batch18.py" "$group" "$idx"
     if [[ $group == initial_qc ]]; then
