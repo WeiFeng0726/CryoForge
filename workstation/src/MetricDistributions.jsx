@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useContext, useEffect, useMemo, useState } from "react";
 import { ArrowRight, Focus, Info } from "lucide-react";
 import {
   binsFor,
@@ -10,9 +10,10 @@ import {
   qPopulation,
 } from "./workbench-data";
 
-const roleText = { initial: "Initial", final: "Post-QC" };
+const MetricRoles = React.createContext({ initial: "Initial", final: "Post-QC" });
 const color = { initial: "#F28E2B", final: "#59A14F" };
 function Legend() {
+  const roleText = useContext(MetricRoles);
   return (
     <div className="wb-plot-legend">
       {Object.keys(color).map((role) => (
@@ -25,6 +26,7 @@ function Legend() {
   );
 }
 function Histogram({ before, after, name, onSelect, selected }) {
+  const roleText = useContext(MetricRoles);
   const values = useMemo(
     () =>
       binsFor(
@@ -132,6 +134,7 @@ function Histogram({ before, after, name, onSelect, selected }) {
   );
 }
 function SequencePlot({ before, after, kind, onSelect }) {
+  const roleText = useContext(MetricRoles);
   const all = [...before, ...after];
   const lo = Math.min(...all.map((r) => r.seq)),
     hi = Math.max(...all.map((r) => r.seq));
@@ -316,6 +319,7 @@ function RamaScatter({ before, after, onSelect }) {
   );
 }
 function Aggregate({ metric }) {
+  const roleText = useContext(MetricRoles);
   if (!metric)
     return (
       <div className="wb-no-data">Metric not archived for this result</div>
@@ -400,7 +404,7 @@ function Aggregate({ metric }) {
       </div>
       {metric.components && (
         <table className="wb-component-scores" aria-label="MolProbity component scores">
-          <thead><tr><th>Component</th><th>Initial</th><th>Post-QC</th></tr></thead>
+          <thead><tr><th>Component</th><th>{roleText.initial}</th><th>{roleText.final}</th></tr></thead>
           <tbody>{metric.components.map((component) => (
             <tr key={component.key}>
               <th>{component.label} {component.higher_better ? "↑" : "↓"}</th>
@@ -418,13 +422,23 @@ function Aggregate({ metric }) {
   );
 }
 
-export function MetricDistributions({
+export function MetricDistributions(props) {
+  const comparison = props.data.comparison;
+  return comparison ? (
+    <MetricRoles.Provider value={{ initial: comparison.baseline_label, final: comparison.candidate_label }}>
+      <MetricDistributionsBody {...props} />
+    </MetricRoles.Provider>
+  ) : <MetricDistributionsBody {...props} />;
+}
+
+function MetricDistributionsBody({
   data,
   review,
   metric,
   onMetric,
   onLocate,
 }) {
+  const roleText = useContext(MetricRoles);
   const [chain, setChain] = useState("all"),
     [population, setPopulation] = useState("paired"),
     [selection, setSelection] = useState(null);
@@ -434,7 +448,7 @@ export function MetricDistributions({
     () => qPopulation(review, chain, population),
     [review, chain, population],
   );
-  const isAggregate = ["molprobity", "clash", "smoc", "fsc"].includes(metric);
+  const isAggregate = ["molprobity", "clash", "smoc", "fsc", "map_cc_mask", "half2_fixed_cc"].includes(metric);
   const selectedMetric = data.metrics.find((m) => m.key === metric);
   const raw = (role, type) =>
     review.roles[role].validation[type].records.filter(
@@ -511,6 +525,9 @@ export function MetricDistributions({
             <option value="clash">Clashscore · Summary score</option>
             <option value="smoc">SMOC · Summary score</option>
             <option value="fsc">Local map-model FSC · Summary score</option>
+            {data.metrics.filter((m) => ["map_cc_mask", "half2_fixed_cc"].includes(m.key)).map((m) => (
+              <option key={m.key} value={m.key}>{metricInfo[m.key].name} · Summary score</option>
+            ))}
           </select>
         </label>
         <label>
@@ -563,11 +580,11 @@ export function MetricDistributions({
           </h2>
           <p>
             {metric === "qscore"
-              ? "Archived residue-level Q-score"
+              ? data.comparison ? "Paired residue-level Q-score" : "Archived residue-level Q-score"
               : metric === "probe"
                 ? "Original clash contact records; residue endpoints are not double-counted"
                 : metric === "rama" || metric === "rotamer"
-                  ? "Archived outliers only, not the full conformation distribution"
+                  ? "Outliers only, not the full conformation distribution"
                   : "Original whole-model or paired-region summaries, not residue-level scores"}
           </p>
         </div>
@@ -576,12 +593,12 @@ export function MetricDistributions({
       {!isAggregate && (
         <div className="wb-distribution-stats">
           <span>
-            Initial <strong>{before.length}</strong>{" "}
+            {roleText.initial} <strong>{before.length}</strong>{" "}
             {metric === "qscore" ? "residues" : "records"}
           </span>
           <ArrowRight size={14} />
           <span>
-            Post-QC <strong>{after.length}</strong>{" "}
+            {roleText.final} <strong>{after.length}</strong>{" "}
             {metric === "qscore" ? "residues" : "records"}
           </span>
           {["qscore", "probe"].includes(metric) && (
@@ -622,8 +639,8 @@ export function MetricDistributions({
         <>
           <div className="wb-data-note">
             {population === "paired"
-              ? `Outside paired set: Initial ${q.initialExcluded}; Post-QC ${q.finalExcluded}.`
-              : "Initial and Post-QC populations may differ."}
+              ? `Outside paired set: ${roleText.initial} ${q.initialExcluded}; ${roleText.final} ${q.finalExcluded}.`
+              : "Populations may differ across models."}
             Missing Q-score: {q.initialMissing} / {q.finalMissing} (not
             zero-filled).
           </div>
@@ -691,7 +708,7 @@ export function MetricDistributions({
                 ].flatMap(([role, rows]) =>
                   rows.map((r, i) => (
                     <tr key={role + i}>
-                      <td>{role === "initial" ? "Initial" : "Post-QC"}</td>
+                      <td>{roleText[role]}</td>
                       <td>{r.key}</td>
                       <td>
                         {metric === "probe"

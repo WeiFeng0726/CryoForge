@@ -5,6 +5,8 @@ export const metricInfo = {
   molprobity: { name: "MolProbity", digits: 3, higher: false },
   clash: { name: "Clashscore", digits: 2, higher: false },
   rama: { name: "Ramachandran outliers", digits: 2, higher: false },
+  map_cc_mask: { name: "Full-map CC_mask", digits: 4, higher: true },
+  half2_fixed_cc: { name: "Half-map 2 fixed-mask CC", digits: 4, higher: true },
 };
 export const format = (v, digits = 3) =>
   Number.isFinite(v) ? v.toFixed(digits) : "N/A";

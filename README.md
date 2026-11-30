@@ -8,6 +8,10 @@ For a real repair from the original model and experimental maps, follow the
 The procedure produces a new job, independent QC records and downloadable mmCIF coordinates.
 Installing only the Python policy package or starting the workstation preview does not run a repair.
 
+For a completed run, see the optional
+[whole-model review and expert report](workstation/README.md#optional-whole-model-review).
+This review is separate from staged repair and does not replace its post-QC model.
+
 **CryoForge is an evidence-gated local repair framework for cryo-EM initial atomic models.**
 
 CryoForge is designed for the stage after an initial model has been generated or

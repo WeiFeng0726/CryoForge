@@ -330,7 +330,7 @@ function RetainedPanel({ data, selected, onFocus }) {
     <section className="wb-region-panel">
       <div className="wb-section-title">
         <h2>
-          Retained changes <span>{data.regions.length}</span>
+          {data.comparison ? "Candidate changes" : "Retained changes"} <span>{data.regions.length}</span>
         </h2>
       </div>
       <div className="wb-search wb-retained-search">
@@ -357,7 +357,7 @@ function RetainedPanel({ data, selected, onFocus }) {
             <span>
               <strong>{rangeName(r)}</strong>
               <small>
-                {r.kind === "completion"
+                {data.comparison ? "Coordinate displacement" : r.kind === "completion"
                   ? "Added coordinates"
                   : r.kind === "backbone"
                     ? "Backbone adjustment"
@@ -593,6 +593,9 @@ export function ResultWorkbench({
   onToast,
   initialTab = "overview",
 }) {
+  const comparison = data.comparison;
+  const baselineLabel = comparison?.baseline_label ?? "Initial";
+  const finalLabel = comparison?.candidate_label ?? "Post-QC";
   const [bundle, setBundle] = useState(null),
     [error, setError] = useState("");
   const [tab, setTab] = useState(
@@ -929,7 +932,7 @@ export function ResultWorkbench({
       <header className="wb-result-header">
         <div>
           <div className="wb-result-meta">
-            <a href="#/examples">Archived result</a>
+            {comparison ? <span>Expert review</span> : <a href="#/examples">Archived result</a>}
             <span>/</span>
             <strong>{data.id}</strong>
             <span>{data.emd}</span>
@@ -939,10 +942,11 @@ export function ResultWorkbench({
             {data.name}
             <span className="wb-complete">
               <CheckCircle2 size={13} />
-              Completed · Post-QC
+              {comparison ? "Evaluated candidate · Not promoted" : "Completed · Post-QC"}
             </span>
           </h1>
           <p>{data.description}</p>
+          {comparison && <p>{comparison.review_note}</p>}
         </div>
         <div className="wb-downloads">
           <a className="button primary" href={data.artifact_url}>
@@ -956,14 +960,16 @@ export function ResultWorkbench({
             </summary>
             <div className="wb-download-menu">
               <a href={data.artifact_url}>Result archive</a>
-              <a href={`/api/examples/${data.id}/desktop-tools`}>
+              {!comparison && <a href={`/api/examples/${data.id}/desktop-tools`}>
                 ChimeraX / Coot bundle
-              </a>
-              <a href={`/api/examples/${data.id}/native-map`}>
+              </a>}
+              {!comparison && <a href={`/api/examples/${data.id}/native-map`}>
                 Full-resolution source map
-              </a>
+              </a>}
+              {comparison && <a href={data.downloads?.initial ?? data.models.initial}>Download CryoForge baseline</a>}
+              {comparison && <a href={data.downloads?.final ?? data.models.final}>Download evaluated candidate</a>}
               <a href={`/cases/${data.id}/repair_regions.csv`} download>
-                Retained regions CSV
+                {comparison ? "Candidate regions CSV" : "Retained regions CSV"}
               </a>
               <a href={`/cases/${data.id}/provenance.json`} download>
                 Source and provenance
@@ -976,7 +982,7 @@ export function ResultWorkbench({
         <div>
           <CheckCircle2 size={17} />
           <span>
-            Retained changes
+            {comparison ? "Candidate changes" : "Retained changes"}
             <strong>
               {countLabel(data.regions.length, "region")}{" "}
               <small>/ {countLabel(data.edited_residues, "residue")}</small>
@@ -990,7 +996,7 @@ export function ResultWorkbench({
             <strong>
               {issuesAvailable ? countLabel(counts.recommended + counts.density, "issue") : "Not imported"}{" "}
               <small>
-                {issuesAvailable ? `Recommended ${counts.recommended} · Review ${counts.density}` : "Stage1/2 history unavailable"}
+                {issuesAvailable ? `Recommended ${counts.recommended} · Review ${counts.density}` : comparison ? "No staged issue ledger" : "Stage1/2 history unavailable"}
               </small>
             </strong>
           </span>
@@ -1036,8 +1042,8 @@ export function ResultWorkbench({
             <div className="wb-view-mode" aria-label="Model comparison mode">
               {[
                 ["compare", "Compare"],
-                ["initial", "Initial only"],
-                ["final", "Post-QC only"],
+                ["initial", comparison ? "Baseline only" : "Initial only"],
+                ["final", comparison ? "Candidate only" : "Post-QC only"],
               ].map(([id, title]) => (
                 <button
                   key={id}
@@ -1081,8 +1087,8 @@ export function ResultWorkbench({
                 value={color}
                 onChange={(e) => { reset(); setColor(e.target.value); }}
               >
-                <option value="repair">Repaired regions</option>
-                <option value="issues">Unresolved regions (Post-QC)</option>
+                <option value="repair">{comparison ? "Candidate changes" : "Repaired regions"}</option>
+                {!comparison && <option value="issues">Unresolved regions (Post-QC)</option>}
                 <option value="qscore">Residue Q-score</option>
                 <option value="rama">Ramachandran outliers</option>
                 <option value="rotamer">Rotamer outliers</option>
@@ -1102,11 +1108,11 @@ export function ResultWorkbench({
                 <>
                   <span>
                     <i className="initial" />
-                    Initial sites
+                    {comparison ? "Baseline sites" : "Initial sites"}
                   </span>
                   <span>
                     <i className="final" />
-                    Retained changes
+                    {comparison ? "Candidate changes" : "Retained changes"}
                   </span>
                   <span>
                     <i className="unchanged" />
@@ -1172,9 +1178,7 @@ export function ResultWorkbench({
               <span
                 className={`wb-model-label ${mode === "compare" || mode === "initial" ? "initial" : "final"}`}
               >
-                {mode === "compare" || mode === "initial"
-                  ? "Initial"
-                  : "Post-QC"}
+                {mode === "compare" || mode === "initial" ? baselineLabel : finalLabel}
               </span>
             </div>
             <div
@@ -1197,7 +1201,7 @@ export function ResultWorkbench({
                 onViewer={registerSecond}
                 onPick={onPick}
               />
-              <span className="wb-model-label final">Post-QC</span>
+              <span className="wb-model-label final">{finalLabel}</span>
             </div>
             {(focused || selectedResidue) && (
               <div className="wb-current-region">

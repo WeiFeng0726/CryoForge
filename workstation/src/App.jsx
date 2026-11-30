@@ -299,7 +299,8 @@ function MolecularCanvas({
   useEffect(() => {
     let live = true;
     let viewer;
-    import("./molecular-viewer")
+    const offlineModule = window.cryoViewerModule;
+    (offlineModule ? import(/* @vite-ignore */ offlineModule) : import("./molecular-viewer"))
       .then(async ({ MolecularViewer }) => {
         if (!live) return;
         viewer = new MolecularViewer(

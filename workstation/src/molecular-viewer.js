@@ -175,10 +175,7 @@ export class MolecularViewer {
     if (this.disposed) return;
     const plugin = this.plugin;
     for (const role of ["initial", "final"]) {
-      const asset = await plugin.builders.data.download(
-        { url: Asset.Url(data.models[role]), isBinary: false },
-        { state: { isGhost: true } },
-      );
+      const asset = await this.loadAsset(data.models[role], false);
       if (this.disposed) return;
       const trajectory = await plugin.builders.structure.parseTrajectory(
         asset,
@@ -212,6 +209,15 @@ export class MolecularViewer {
     );
     this.home = plugin.canvas3d.camera.getSnapshot();
     this.onReady?.();
+  }
+  async loadAsset(url, isBinary) {
+    const options = { state: { isGhost: true } };
+    if (!window.cryoViewerModule)
+      return this.plugin.builders.data.download({ url: Asset.Url(url), isBinary }, options);
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`Embedded resource unavailable: ${url}`);
+    const data = isBinary ? new Uint8Array(await response.arrayBuffer()) : await response.text();
+    return this.plugin.builders.data.rawData({ data, label: url.split("/").pop() }, options);
   }
   setMode(mode) {
     this.mode = mode;
@@ -318,10 +324,7 @@ export class MolecularViewer {
     if (!this.ready || this.disposed || !this.data.density) return;
     if (visible && !this.volumeRep) {
       const plugin = this.plugin;
-      const data = await plugin.builders.data.download(
-        { url: Asset.Url(this.data.density.url), isBinary: true },
-        { state: { isGhost: true } },
-      );
+      const data = await this.loadAsset(this.data.density.url, true);
       const parsed = await plugin.dataFormats.get("ccp4").parse(plugin, data);
       this.volume = parsed.volume;
       this.volumeRep = await plugin
