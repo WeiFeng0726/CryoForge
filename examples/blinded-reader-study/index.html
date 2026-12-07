@@ -1,0 +1,9 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Structural review | CryoForge</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/style.css"></head><body>
+<header><span class="brand">CryoForge</span><span class="rule"></span><span>Expert review</span><button id="logout" hidden>Sign out</button></header>
+<main id="login"><section id="access"><h1>Blinded structural review</h1><p id="loginMsg" role="status">Opening review...</p></section></main>
+<main id="work" hidden><div class="top"><h1>Structural assessment</h1><div id="progress"></div></div>
+<div class="desktop"><section class="visual"><div class="toolbar"><label>Case<select id="case"></select></label><label>Field of view<select id="window"></select></label><label>Density<select id="map"><option value="full">Full map</option><option value="half1">Half-map 1</option><option value="half2">Half-map 2</option><option value="">No map</option></select></label><button id="reset" title="Reset camera" aria-label="Reset camera">&#8634;</button></div>
+<div class="modelbar" role="group" aria-label="Anonymous model"><button data-model="A">Model A</button><button data-model="B">Model B</button><button data-model="C">Model C</button></div>
+<div id="canvas"></div><div class="status"><span id="status" role="status"></span><span id="atom"></span></div></section>
+<aside><h2 id="scoreTitle">Assessment</h2><p class="scale">1 = lowest &nbsp;&middot;&nbsp; 5 = highest</p><form id="form"><div id="dims"></div><label>Estimated manual revision (min)<input type="number" min="0" max="10000" step="any" id="mins"></label><label>Notes<textarea id="note" rows="3" maxlength="1500"></textarea></label><div class="save"><button class="primary" id="save">Save assessment</button><span id="msg" role="status"></span></div></form></aside></div></main>
+<script src="/app.js"></script></body></html>
