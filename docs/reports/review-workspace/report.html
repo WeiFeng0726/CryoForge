@@ -1,0 +1,12 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CryoForge | Expert report</title><link rel="stylesheet" href="workspace.css"></head>
+<body class="report"><header><a href="index.html">&larr; Review workspace</a><strong id="case"></strong></header><iframe title="Interactive expert report" allowfullscreen></iframe>
+<script>
+function openReport(){
+  const id=location.hash.slice(1).toUpperCase();
+  if(!['9VJ4','9W9H','9LL0','9V3V','37IB'].includes(id)){location.replace('index.html');return}
+  document.querySelector('#case').textContent=id;
+  document.querySelector('iframe').src='cases/'+id+'-expert.html';
+  document.title='CryoForge | '+id+' expert report';
+}
+addEventListener('hashchange',openReport);openReport();
+</script></body></html>

@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 STATIC = {"/":("index.html","text/html; charset=utf-8"), "/app.js":("app.js","text/javascript"), "/view.js":("view.js.gz","text/javascript"), "/metric-styles.js":("metric-styles.js","text/javascript"), "/style.css":("style.css","text/css"), "/preview.css":("preview.css","text/css")}
 
-def serve(root,port):
+def serve(root,port,workspace=None):
     order_file=ROOT/"viewer-order.json"
     cases=json.loads(order_file.read_text())
     inventory=json.loads((ROOT/"assets.json").read_text())
@@ -23,17 +23,17 @@ def serve(root,port):
     session=hashlib.sha256(b"aggregate-v2:"+order_file.read_bytes()).hexdigest()
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args): pass
-        def send(self,data,mime="application/json",coded=False):
-            if not isinstance(data,Path):
+        def send(self,data,mime="application/json",coded=False,policy=None):
+            if not isinstance(data,(bytes,Path)):
                 data=json.dumps(data,allow_nan=False).encode()
-            elif not data.is_file():
+            elif isinstance(data,Path) and not data.is_file():
                 return self.send_error(404)
             self.send_response(200)
             self.send_header("Content-Type",mime)
             self.send_header("Content-Length",str(data.stat().st_size if isinstance(data,Path) else len(data)))
             self.send_header("Cache-Control","no-store")
             self.send_header("X-Content-Type-Options","nosniff")
-            self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' blob:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'")
+            self.send_header("Content-Security-Policy",policy or "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' blob:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'")
             if coded:self.send_header("Content-Encoding","gzip")
             self.end_headers()
             if isinstance(data,Path):
@@ -41,6 +41,24 @@ def serve(root,port):
             else:self.wfile.write(data)
         def do_GET(self):
             if self.headers.get("Host") not in {f"127.0.0.1:{port}",f"localhost:{port}"}:return self.send_error(403)
+            if self.path.startswith("/workspace/"):
+                item=self.path[len("/workspace/"):]
+                if not workspace:
+                    if item:return self.send_error(404)
+                    self.send_response(302)
+                    self.send_header("Location","https://github.com/WeiFeng0726/CryoForge/releases/tag/expert-review-workspace-v1")
+                    self.end_headers()
+                    return
+                if item in ("","index.html"):
+                    html=(workspace/"index.html").read_bytes().replace(b"blind/index.html#",b"/#")
+                    return self.send(html,"text/html; charset=utf-8")
+                if item=="workspace.css":return self.send(workspace/item,"text/css")
+                ids="(?:9VJ4|9W9H|9LL0|9V3V|37IB)"
+                if re.fullmatch(r"thumbs/"+ids+r"\.png",item):return self.send(workspace/item,"image/png")
+                if item=="report.html" or re.fullmatch(r"cases/"+ids+"-expert.html",item):
+                    policy="default-src 'self' blob: data:; script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'; base-uri 'none'; object-src 'none'"
+                    return self.send(workspace/item,"text/html; charset=utf-8",policy=policy)
+                return self.send_error(404)
             if self.path in STATIC:
                 filename,mime=STATIC[self.path]
                 return self.send(ROOT/filename,mime,filename.endswith(".gz"))
@@ -67,5 +85,6 @@ if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("--port",type=int,default=8781)
     p.add_argument("--data-dir",type=Path,default=ROOT/"data")
+    p.add_argument("--workspace-dir",type=Path,help="Extracted expert review workspace (optional)")
     args=p.parse_args()
-    serve(args.data_dir,args.port)
+    serve(args.data_dir,args.port,args.workspace_dir)

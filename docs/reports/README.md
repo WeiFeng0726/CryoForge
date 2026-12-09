@@ -1,28 +1,12 @@
-# CryoForge expert-review report examples
+# Expert review workspace
 
-This folder contains static demonstration reports for the CryoForge expert-facing
-report module. The reports are designed to show what an expert receives after a
-staged repair run:
+**[Download the integrated workspace (ZIP)](https://github.com/WeiFeng0726/CryoForge/releases/download/expert-review-workspace-v1/CryoForge-Review-Workspace.zip)**. Extract the entire ZIP and open `index.html` in a current desktop version of Chrome or Edge. The interactive reports and blinded viewer work offline; no Python, installation or web server is needed.
 
-- complete stage status,
-- accepted repairs,
-- low-confidence or partial repairs,
-- expert-review queues,
-- remaining work and stop reasons,
-- rollback-protected or data-limited decisions,
-- traceable audit TSV files and ChimeraX session scripts.
+| Section | What to open |
+| --- | --- |
+| Expert-report examples | Five named reports: 9VJ4, 9W9H, 9LL0, 9V3V and 37IB. Compare Initial and Post-QC models, inspect local map evidence, and review retained and unresolved regions. |
+| Blinded reader study | Nine **separate** cases with anonymized Models A/B/C. After inspecting the cases, enter one six-dimension overall assessment and export one CSV per reader. |
 
-Open the current example set:
+The displayed maps are interactive inspection volumes. [Download original-resolution full maps, half-maps and the matching anonymous coordinates](https://github.com/WeiFeng0726/CryoForge/releases/tag/blinded-reader-downloads-v2) separately. Release downloads require authorized access to this private repository. Use the same browser profile and extracted location for a scoring session, and export the CSV before moving the workspace. No organizer key or completed scores are distributed.
 
-- [CryoForge expert report prototype 20260702](cryoforge_expert_report_prototype_20260702/index.html)
-
-When GitHub Pages is enabled from the repository `docs/` directory, the same
-report can be viewed at:
-
-```text
-https://<owner>.github.io/<repo>/reports/cryoforge_expert_report_prototype_20260702/
-```
-
-The examples are documentation artifacts only. Deposited/gold reference models
-shown in the reports are post hoc audit displays and are not runtime repair
-evidence.
+[Python-based viewer](../../examples/blinded-reader-study/README.md) · [Earlier report prototype](cryoforge_expert_report_prototype_20260702/index.html)

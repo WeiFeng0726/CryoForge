@@ -233,35 +233,12 @@ selector-audit/data-limited boundary case.
 
 ## Expert-report examples
 
-Static demonstration reports are included under:
+**[Download the expert review workspace](https://github.com/WeiFeng0726/CryoForge/releases/download/expert-review-workspace-v1/CryoForge-Review-Workspace.zip)**. Extract the ZIP and open `index.html` in Chrome or Edge. No installation or server is required.
 
-```text
-docs/reports/cryoforge_expert_report_prototype_20260702/
-```
+- **Expert reports:** inspect Initial and Post-QC models, experimental density, retained edits and unresolved regions for five cases (9VJ4, 9W9H, 9LL0, 9V3V and 37IB).
+- **Blinded reader study:** inspect Models A/B/C across nine separate cases, then complete one six-item overall assessment and export the scores as CSV.
 
-Open locally:
-
-```bash
-python -m webbrowser docs/reports/cryoforge_expert_report_prototype_20260702/index.html
-```
-
-If GitHub Pages is enabled from the `docs/` directory, the reports can be viewed
-at:
-
-```text
-https://weifeng0726.github.io/CryoForge/reports/cryoforge_expert_report_prototype_20260702/
-```
-
-The reports illustrate the intended expert-facing output:
-
-- complete stage status,
-- accepted repairs,
-- low-confidence or partial repairs,
-- expert-review queues,
-- remaining unresolved regions,
-- rollback-protected candidates,
-- data-limited stop decisions,
-- traceable audit tables and ChimeraX session scripts.
+[Workspace guide and original-resolution map downloads](docs/reports/README.md).
 
 ## Data policy
 
