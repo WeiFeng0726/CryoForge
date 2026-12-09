@@ -3,8 +3,10 @@
 <title>CryoForge | Expert review</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/preview.css">
 </head><body>
 <header><span class="brand">CryoForge</span><span class="rule"></span><span>Expert review</span><span class="preview-label">Local assessment</span></header>
-<main><div class="top"><h1>Structural assessment</h1></div><div class="desktop">
-<section class="visual" aria-label="Structural viewer">
+<main>
+<nav class="review-nav" aria-label="Expert review"><a href="#cases" aria-current="page">Case review</a><a href="#assessment">Overall assessment</a></nav>
+<section id="case-view" class="visual" aria-labelledby="case-heading">
+<h1 id="case-heading">Case review</h1>
 <div class="toolbar">
 <label>Case<select id="case"></select></label><a id="case-download" target="_blank" rel="noopener">Download case ZIP</a>
 <label>Field of view<select id="window"></select></label>
@@ -15,8 +17,9 @@
 <div id="canvas"></div><div id="legend" aria-live="polite"></div>
 <div class="status"><span id="status" role="status">Loading structure and density...</span></div><p id="atom" aria-live="polite"></p>
 </section>
-<aside><h2>Expert assessment</h2><p class="scale" id="score-scale">Score: 1&ndash;5</p>
-<table aria-label="Blinded model assessment"><thead><tr><th scope="col">Dimension</th><th scope="col">Model A</th><th scope="col">Model B</th><th scope="col">Model C</th></tr></thead>
+<section id="overall-view" aria-labelledby="overall-heading" hidden><h1 id="overall-heading">Overall assessment across all 9 cases</h1>
+<p class="scale" id="score-scale">After reviewing all nine cases, give each model one score per dimension (1&ndash;5).</p>
+<table aria-labelledby="overall-heading"><thead><tr><th scope="col">Dimension</th><th scope="col">Model A</th><th scope="col">Model B</th><th scope="col">Model C</th></tr></thead>
 <tbody id="rubric"></tbody></table>
-<div class="assessment-actions"><span id="draft-status" role="status"></span><button id="export" type="button" disabled>Export CSV</button></div></aside></div></main>
+<div class="assessment-actions"><span id="draft-status" role="status"></span><button id="export" type="button" disabled>Export overall scores (CSV)</button></div></section></main>
 <script src="/metric-styles.js"></script><script src="/view.js"></script><script src="/app.js"></script></body></html>

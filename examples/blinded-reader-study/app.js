@@ -50,6 +50,23 @@ el('export').onclick=()=>{
 for(const [key,s] of Object.entries(window.metricStyles))el('color').add(new Option(s.label,key));
 const viewer=new ReviewScene();
 let n=1,m='A',w=0,data,busy=false;
+let sessionReady=false,viewerStarted=false;
+function switchView(){
+  const overall=location.hash==='#assessment';
+  el('case-view').hidden=overall;el('overall-view').hidden=!overall;
+  for(const a of document.querySelectorAll('.review-nav a')){
+    if(a.hash===(overall?'#assessment':'#cases'))a.setAttribute('aria-current','page');
+    else a.removeAttribute('aria-current');
+  }
+  if(!overall && sessionReady){
+    if(!viewerStarted){
+      viewerStarted=true;
+      run(async()=>{await viewer.init(el('canvas'),text=>el('atom').textContent=text);await openCase()});
+    }else requestAnimationFrame(()=>window.dispatchEvent(new Event('resize')));
+  }
+}
+window.addEventListener('hashchange',switchView);
+switchView();
 function legend(){
   const s=window.metricStyles[el('color').value];el('legend').replaceChildren();
   if(!s)return;
@@ -86,9 +103,10 @@ el('case').onchange=()=>run(async()=>{n=Number(el('case').value);await openCase(
 el('window').onchange=()=>run(async()=>{w=Number(el('window').value);await draw(true)});
 el('color').onchange=el('map').onchange=()=>run(()=>draw(false));
 el('reset').onclick=()=>run(()=>draw(true));
-run(async()=>{const resp=await fetch('/api/me');if(!resp.ok)throw Error('Preview unavailable');
+(async()=>{const resp=await fetch('/api/me');if(!resp.ok)throw Error('Preview unavailable');
   const {completed,session,aggregateAssignment}=await resp.json();
   if(aggregateAssignment===true)buildRubric(session);
   else el('draft-status').textContent='Scoring unavailable until the updated preview is restarted.';
   el('case').replaceChildren(...completed.map((_,i)=>new Option('Case '+String(i+1).padStart(2,'0'),i+1)));
-  await viewer.init(el('canvas'),text=>el('atom').textContent=text);await openCase()});
+  sessionReady=true;switchView();
+})().catch(e=>{document.body.dataset.ready='error';el('draft-status').textContent=e.message;el('status').textContent=e.message});

@@ -1,7 +1,8 @@
 # Blinded expert review: nine cases
 
-Review Models A, B and C across all nine cases, then complete **one overall
-six-item assessment**. The same letter has the same meaning across cases and
+Inspect Models A, B and C in **Case review**. No scores are entered for
+individual cases. After all nine, open **Overall assessment** and complete
+**one six-item form for the whole set**. The same letter has the same meaning across cases and
 in the downloadable coordinates. Scores (1-5) are saved in the current browser.
 Use a separate browser profile per reader and export the CSV for the organizer.
 Neither reviewer scores nor the organizer's answer key are included here.
