@@ -1,61 +1,94 @@
 'use strict';
-const el=id=>document.getElementById(id);
-const dims={density:'Experimental density fidelity',geometry:'Stereochemical plausibility',connectivity:'Connectivity and interpretability',readiness:'Expert readiness'};
-const controls=[el('case'),el('window'),el('map'),el('reset'),...document.querySelectorAll('[data-model]')];
-let viewer,data,n=1,m='A',w=0,dirty=false,busy=false,counts=[],sessionTag='';
-for(const [k,title] of Object.entries(dims)){
- const fs=document.createElement('fieldset'),legend=document.createElement('legend'),row=document.createElement('div');legend.textContent=title;row.className='choices';
- for(let i=1;i<=5;i++){const l=document.createElement('label'),a=document.createElement('input'),b=document.createElement('span');a.type='radio';a.name=k;a.value=i;a.required=true;b.textContent=i;l.append(a,b);row.append(l);}
- fs.append(legend,row);el('dims').append(fs);
+const el=id=>document.getElementById(id), models=[...document.querySelectorAll('[data-model]')];
+const controls=[el('case'),el('window'),el('map'),el('color'),el('reset'),...models];
+const dimensions=['Overall fidelity','Experimental density fidelity','Stereochemical plausibility','Local connectivity & interpretability','Expert readiness','Report utility'];
+const groups=models.map(b=>'Model '+b.dataset.model);
+const inputs=new Map();
+let prefix='',assignment='';
+let storageAvailable=true;
+function draftStatus(){
+  const cells=[...inputs.values()],filled=cells.filter(input=>input.value&&input.validity.valid).length;
+  const invalid=cells.some(input=>!input.validity.valid);
+  el('export').disabled=invalid||filled===0;
+  if(invalid){el('draft-status').textContent='Enter a score from 1 to 5.';return}
+  el('draft-status').textContent=filled+' / '+inputs.size+(storageAvailable?(filled?' scored \u00b7 Saved in this browser':' scored'):' scored \u00b7 Not saved in this browser');
 }
-async function req(path,body){
- const headers=path==='/api/score'?{'X-Review-Session':sessionTag}:{};
- const r=await fetch(path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify(body)});
- if(!r.ok){if(r.status===401&&!el('work').hidden){location.reload();}throw Error(r.status===429?'Too many attempts. Try again in a minute.':r.status===401?'This review link is not valid.':r.status===409?'This browser changed reviewers. Reopen your personal review link before saving.':'Request failed ('+r.status+').');}
- return r.json();
-}
-async function engine(){
- if(!window.ReviewScene)await new Promise((resolve,reject)=>{let s=document.createElement('script');s.src='/view.js';s.onload=resolve;s.onerror=()=>reject(Error('Viewer download failed.'));document.head.append(s);});
- viewer=new ReviewScene();await viewer.init(el('canvas'),label=>el('atom').textContent=label);
-}
-function controlsOn(enabled){for(const item of controls)item.disabled=!enabled;el('save').disabled=!enabled;}
-function progress(){el('progress').textContent=counts.reduce((a,b)=>a+b,0)+' / 27 assessments saved';el('case').replaceChildren(...counts.map((v,i)=>new Option('Case '+String(i+1).padStart(2,'0')+' ('+v+'/3)',i+1)));el('case').value=n;}
-function fields(){const s=data.scores[m]||{};el('form').reset();for(const k of Object.keys(dims)){const x=document.querySelector('input[name='+k+'][value="'+s[k]+'"]');if(x)x.checked=true;}
- el('mins').value=s.minutes??'';el('note').value=s.note||'';el('scoreTitle').textContent='Model '+m+' assessment';el('msg').textContent=s.density?'Saved':'';dirty=false;
-}
-async function draw(focus){for(const b of document.querySelectorAll('[data-model]'))b.setAttribute('aria-pressed',String(b.dataset.model===m));
- el('status').textContent='Loading structure and density...';el('atom').textContent='';
- const has=await viewer.show(n,m,w,el('map').value,data,focus);
- el('status').textContent=(has?(w?'Native-grid window '+w:'Whole structure'):'No modeled residues in this window')+(el('map').value?' | Contour '+Number((w?data.windows[w-1]:data.whole).levels[el('map').value]).toPrecision(3):'');document.body.dataset.ready='yes';
-}
-async function openCase(){data=await req('/api/case/'+n);w=0;m='A';el('window').replaceChildren(new Option('Whole structure',0),...data.windows.map((_,i)=>new Option('Window '+String(i+1).padStart(2,'0'),i+1)));await viewer.clear();fields();await draw(true);}
-async function act(fn){if(busy)return;busy=true;controlsOn(false);document.body.dataset.ready='loading';try{await fn();}catch(e){el('status').textContent=e.message;document.body.dataset.ready='error';}finally{busy=false;controlsOn(true);if(document.body.dataset.ready==='error')el('save').disabled=true;}}
-function leave(){return !dirty||confirm('Discard the unsaved assessment?');}
-async function start(info){counts=info.completed;sessionTag=info.session;el('work').hidden=false;el('login').hidden=true;el('logout').hidden=false;progress();await act(async()=>{el('status').textContent='Loading 3D viewer...';await engine();await openCase();});}
-el('form').oninput=()=>{dirty=true;el('msg').textContent='Unsaved';};
-el('form').onsubmit=async ev=>{ev.preventDefault();if(!data||document.body.dataset.ready==='error')return;await act(async()=>{
- const x={case:n,model:m,minutes:el('mins').value===''?null:Number(el('mins').value),note:el('note').value};
- for(const k of Object.keys(dims))x[k]=Number(document.querySelector('input[name='+k+']:checked').value);
- await req('/api/score',x);data.scores[m]=x;dirty=false;el('msg').textContent='Saved';counts=(await req('/api/me')).completed;progress();document.body.dataset.ready='yes';});};
-for(const b of document.querySelectorAll('[data-model]'))b.onclick=()=>{if(b.dataset.model!==m&&leave())act(async()=>{m=b.dataset.model;fields();await draw(false);});};
-el('case').onchange=()=>{if(!leave()){el('case').value=n;return;}act(async()=>{n=Number(el('case').value);await openCase();});};
-el('map').onchange=()=>act(()=>draw(false));el('window').onchange=()=>act(async()=>{w=Number(el('window').value);await draw(true);});
-el('reset').onclick=()=>act(()=>draw(true));el('logout').onclick=async()=>{if(leave()){await req('/api/logout',{});dirty=false;location.reload();}};
-window.addEventListener('beforeunload',ev=>{if(dirty){ev.preventDefault();ev.returnValue='';}});
-window.addEventListener('hashchange',()=>{if(location.hash.startsWith('#review='))location.reload();});
-(async()=>{
- const fragment=location.hash;
- if(fragment)history.replaceState(null,'',location.pathname);
- try{
-  if(fragment){
-   if(!window.isSecureContext)throw Error('Open your personal link using HTTPS.');
-   const match=/^#review=([A-Za-z0-9_-]{32,128})$/.exec(fragment);
-   if(!match)throw Error('This review link is incomplete.');
-   await req('/api/login',{code:match[1]});
+function buildRubric(session){
+  if(!/^[a-f0-9]{64}$/.test(session))throw Error('Assessment unavailable');
+  assignment=session;prefix='cryoforge:blind:nine-cases:v2:'+session+':';
+  for(const name of dimensions){
+  const row=el('rubric').insertRow(), title=document.createElement('th');
+  title.scope='row';title.textContent=name;row.append(title);
+  for(const group of groups){
+    const cell=row.insertCell();
+    const key=prefix+name+':'+group, input=document.createElement('input');
+    input.type='number';input.min='1';input.max='5';input.step='any';input.inputMode='decimal';
+    input.setAttribute('aria-describedby','score-scale');
+    input.setAttribute('aria-label',name+' / '+group);inputs.set(key,input);cell.append(input);
+    try{input.value=localStorage.getItem(key)||''}catch{storageAvailable=false}
+    input.oninput=()=>{
+      if(!input.validity.valid){draftStatus();return}
+      try{if(input.value)localStorage.setItem(key,input.value);else localStorage.removeItem(key);storageAvailable=true}
+      catch{storageAvailable=false}
+      draftStatus();
+    };
   }
-  const r=await fetch('/api/me');
-  if(r.status===401){el('loginMsg').textContent='Open the personal review link sent to you by the study organizer.';return;}
-  if(!r.ok)throw Error('Cannot open the review. Reopen your original link to retry.');
-  await start(await r.json());
- }catch(e){el('loginMsg').textContent=e.message;}
-})();
+  }
+  draftStatus();
+}
+window.addEventListener('storage',e=>{
+  if(e.key===null){for(const input of inputs.values())input.value=''}
+  else if(inputs.has(e.key))inputs.get(e.key).value=e.newValue||'';
+  draftStatus();
+});
+el('export').onclick=()=>{
+  const rows=[['Evaluation dimension',...groups],...dimensions.map(d=>[d,...groups.map(g=>inputs.get(prefix+d+':'+g).value)])];
+  const csv=rows.map(row=>row.map(v=>'"'+v.replaceAll('"','""')+'"').join(',')).join('\r\n')+'\r\n';
+  const url=URL.createObjectURL(new Blob(['\uFEFF',csv],{type:'text/csv;charset=utf-8'})), a=document.createElement('a');
+  a.href=url;a.download='CryoForge_blinded_assessment_'+assignment.slice(0,16)+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+};
+for(const [key,s] of Object.entries(window.metricStyles))el('color').add(new Option(s.label,key));
+const viewer=new ReviewScene();
+let n=1,m='A',w=0,data,busy=false;
+function legend(){
+  const s=window.metricStyles[el('color').value];el('legend').replaceChildren();
+  if(!s)return;
+  for(const [i,label] of [...s.labels,'N/A'].entries()){
+    const chip=document.createElement('span'),swatch=document.createElement('i');
+    swatch.style.backgroundColor='#'+(s.colors[i]??0xbfc3c7).toString(16).padStart(6,'0');
+    chip.append(swatch,label);el('legend').append(chip);
+  }
+}
+async function draw(focus){
+  for(const b of models)b.setAttribute('aria-pressed',String(b.dataset.model===m));
+  el('atom').textContent='';el('status').textContent='Loading structure and density...';legend();
+  const key=el('map').value, reg=w?data.windows[w-1]:data.whole;
+  const has=await viewer.show(n,m,w,key,data,focus,el('color').value);
+  el('status').textContent=(has?(w?'Local window '+w:'Whole structure'):'No modeled residues in this window')+(key?' | Contour '+Number(reg.levels[key]).toPrecision(3):'');
+}
+async function openCase(){
+  const resp=await fetch('/api/case/'+n);if(!resp.ok)throw Error('Case unavailable');
+  data=await resp.json();m='A';w=0;
+  const link=el('case-download');
+  link.hidden=!data.download;
+  if(data.download)link.href=data.download;else link.removeAttribute('href');
+  el('window').replaceChildren(new Option('Whole structure','0'),...data.windows.map((_,i)=>new Option('Window '+String(i+1).padStart(2,'0'),i+1)));
+  await viewer.clear();await draw(true);
+}
+async function run(task){
+  if(busy)return;busy=true;controls.forEach(c=>c.disabled=true);document.body.dataset.ready='loading';
+  try{await task();document.body.dataset.ready='yes'}
+  catch(e){document.body.dataset.ready='error';el('status').textContent=e.message;console.error(e)}
+  finally{controls.forEach(c=>c.disabled=false);busy=false}
+}
+for(const b of models)b.onclick=()=>run(async()=>{m=b.dataset.model;await draw(false)});
+el('case').onchange=()=>run(async()=>{n=Number(el('case').value);await openCase()});
+el('window').onchange=()=>run(async()=>{w=Number(el('window').value);await draw(true)});
+el('color').onchange=el('map').onchange=()=>run(()=>draw(false));
+el('reset').onclick=()=>run(()=>draw(true));
+run(async()=>{const resp=await fetch('/api/me');if(!resp.ok)throw Error('Preview unavailable');
+  const {completed,session,aggregateAssignment}=await resp.json();
+  if(aggregateAssignment===true)buildRubric(session);
+  else el('draft-status').textContent='Scoring unavailable until the updated preview is restarted.';
+  el('case').replaceChildren(...completed.map((_,i)=>new Option('Case '+String(i+1).padStart(2,'0'),i+1)));
+  await viewer.init(el('canvas'),text=>el('atom').textContent=text);await openCase()});

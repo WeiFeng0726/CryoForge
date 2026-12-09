@@ -1,0 +1,47 @@
+[
+  {
+    "case": "009ee510e0c38882",
+    "order": "zyx",
+    "url": "https://github.com/WeiFeng0726/CryoForge/releases/download/blinded-reader-downloads-v2/Case-01.zip"
+  },
+  {
+    "case": "0175f370cf653bdc",
+    "order": "zyx",
+    "url": "https://github.com/WeiFeng0726/CryoForge/releases/download/blinded-reader-downloads-v2/Case-02.zip"
+  },
+  {
+    "case": "1a210c7292ce9122",
+    "order": "yxz",
+    "url": "https://github.com/WeiFeng0726/CryoForge/releases/download/blinded-reader-downloads-v2/Case-03.zip"
+  },
+  {
+    "case": "b40622dbb5a5331f",
+    "order": "zyx",
+    "url": "https://github.com/WeiFeng0726/CryoForge/releases/download/blinded-reader-downloads-v2/Case-04.zip"
+  },
+  {
+    "case": "b9de9313c9574f9f",
+    "order": "yxz",
+    "url": "https://github.com/WeiFeng0726/CryoForge/releases/download/blinded-reader-downloads-v2/Case-05.zip"
+  },
+  {
+    "case": "d800d60b7572509f",
+    "order": "xzy",
+    "url": "https://github.com/WeiFeng0726/CryoForge/releases/download/blinded-reader-downloads-v2/Case-06.zip"
+  },
+  {
+    "case": "e35997fbaa8c3710",
+    "order": "yxz",
+    "url": "https://github.com/WeiFeng0726/CryoForge/releases/download/blinded-reader-downloads-v2/Case-07.zip"
+  },
+  {
+    "case": "f40ecd3d5de5bb35",
+    "order": "yxz",
+    "url": "https://github.com/WeiFeng0726/CryoForge/releases/download/blinded-reader-downloads-v2/Case-08.zip"
+  },
+  {
+    "case": "fccebbf10be50ae4",
+    "order": "zxy",
+    "url": "https://github.com/WeiFeng0726/CryoForge/releases/download/blinded-reader-downloads-v2/Case-09.zip"
+  }
+]
