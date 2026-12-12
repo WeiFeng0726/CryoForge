@@ -1,16 +1,39 @@
 # CryoForge workstation installer
 
-Start with the [local Linux / WSL2 installation guide](deployment/rescue-v1/LOCAL-INSTALL.md).
-It describes installing the Python environment, provisioning separately
-licensed native tools, validating the site configuration, and running and
-verifying a fresh 9W9H case. For a managed cluster, use the
-[Slurm installation guide](deployment/rescue-v1/INSTALL.md).
+[User manual (PDF, 7 pages)](examples/9W9H/CryoForge_User_Manual.pdf) · [Terminal instructions](deployment/rescue-v1/LOCAL-INSTALL.md) · [Native tools](deployment/rescue-v1/site-setup/README.md) · [Managed Slurm sites](deployment/rescue-v1/INSTALL.md)
 
-This package does not include vendor binaries, experimental maps, deposited
-reference models or previous repair outputs. The 9W9H starter coordinates,
-construct sequence, checkpoints and tool adapters are included. Successful
-installation alone does not mean the tutorial repair passed QC.
+## Start with Codex (recommended)
 
-The [workstation preview and expert export](workstation/README.md) and the
-[optional Codex whole-model review](.agents/skills/cryoforge-whole-model-review/SKILL.md)
-are separate from the 9W9H repair launcher.
+Open this folder in Codex with access to a Linux or WSL2 shell. Keep the hidden
+`.agents` directory. The [project skill](.agents/skills/cryoforge-repair-agent/SKILL.md)
+is included; you do not need a second skill or a global installation. If the
+skill is missing, check that you opened the folder containing `pyproject.toml`
+and `.agents`, then reload Codex.
+
+Enter each request **in Codex**, not in the shell. Start with setup:
+
+> `$cryoforge-repair-agent Set up CryoForge locally for 9W9H. Check the native tools, list anything missing and stop before repair.`
+
+After installing the separately supplied tools and passing the environment check:
+
+> `$cryoforge-repair-agent Run the standard 9W9H example locally. Verify the inputs, show progress and give me this run's QC report, final.cif and ZIP.`
+
+Check the local run ID and download the standard endpoint from `result/QC.html`.
+For a **full agent-assisted repair**, continue from the verified standard result:
+
+> `$cryoforge-repair-agent Continue from this verified checkpoint. Review residual gaps and geometry, assess the whole model, repeat QC and compare the selected final model with the original input.`
+
+The standard launcher does not run the agent follow-up automatically.
+Keep the standard output intact; report any additional accepted changes separately.
+The offline QC page is different from the [interactive workbench](workstation/README.md).
+
+## Requirements
+
+The local 9W9H example uses x86-64 Linux or Ubuntu under WSL2, Python 3.10 or
+3.12 and 32 available logical CPUs. The reference allocation is 128 GiB.
+The ZIP includes model weights, initial coordinates, sequences and verification
+tools. Vendor programs are installed separately. The input commands download
+the full map, both half maps and three priors. No prior result is required.
+
+The standard tutorial also works from a Linux shell without Codex.
+Use one route per run. Installation checks do not certify an end-to-end repair.

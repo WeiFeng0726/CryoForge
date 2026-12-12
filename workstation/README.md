@@ -7,13 +7,12 @@ This directory contains the local web client, FastAPI server and diagnostic work
 
 This starts a preview. It can save a submitted task; it does not run the full scientific repair. The separate diagnostic configuration launched by scripts/serve-workstation.py needs a matched runtime with the original source manifest. Native maps and case-specific sequence files for optional desktop exports must be installed separately in native-maps/ and case-sequences/. The special historical continuation publisher must not be treated as a general 9W9H job backend.
 
-## Optional whole-model review
+## Agent-assisted follow-up
 
-Use the [companion Codex skill](../.agents/skills/cryoforge-whole-model-review/SKILL.md)
-after an explicitly authorized CryoForge run with a verified post-QC endpoint.
-Open the checkout in Codex to make the repository-scoped skill available. This
-is an expert-led optional pass, not a new automatic stage or a reason to overwrite
-the original post-QC model. Install and license Phenix separately if using its
+Use the [same project skill](../.agents/skills/cryoforge-repair-agent/SKILL.md)
+for the standard example and a requested full repair. For the latter, continue
+from the verified post-QC endpoint in a separate directory. Do not overwrite
+the standard model. Install and license Phenix separately if using its
 real-space refinement, and install the native validation tools (including MapQ
 for Q-score) as described in the [deployment guide](../deployment/rescue-v1/INSTALL.md).
 Keep the experimental full map and both registered half maps available. Do not
@@ -22,8 +21,7 @@ use deposited coordinates during review or fitting.
 The standard workstation can export an interactive, standalone comparison from
 an evaluated coordinate-only proposal. The browser report needs WebGL but no
 worker, server or network. Its bundled density preview is for visualization; QC
-uses the original registered maps. The installer archive includes a prebuilt
-`workstation/dist`. For a source checkout run `pnpm install --frozen-lockfile`
+uses the original registered maps. If `workstation/dist` is absent, run `pnpm install --frozen-lockfile`
 and `pnpm run build` inside `workstation` first.
 
 From `workstation`, in a Python environment with the exporter dependencies:

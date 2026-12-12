@@ -1,145 +1,248 @@
-\documentclass[11pt,a4paper]{article}
-\usepackage[margin=23mm,top=22mm,bottom=21mm,headheight=15pt]{geometry}
+\documentclass[10pt,letterpaper]{article}
+\usepackage[margin=1in]{geometry}
 \usepackage[T1]{fontenc}
-\usepackage{lmodern,tgheros,microtype}
-\renewcommand{\familydefault}{\sfdefault}
-\usepackage{graphicx,booktabs,tabularx,array,enumitem,xcolor,listings,upquote,fancyhdr,titlesec}
-\definecolor{ink}{HTML}{233640}\definecolor{sea}{HTML}{266578}\definecolor{pale}{HTML}{F2F6F6}
-\usepackage[colorlinks=true,urlcolor=sea,linkcolor=sea,pdftitle={CryoForge User Manual: Running the 9W9H repair}]{hyperref}
-\pagestyle{fancy}\fancyhf{}\fancyhead[L]{\small CryoForge User Manual}\fancyhead[R]{\small 9W9H / Kinesin-2--KAP3}
-\fancyfoot[L]{\footnotesize Existing-model repair}\fancyfoot[R]{\footnotesize\thepage}\renewcommand{\headrulewidth}{0.35pt}
-\setlength{\parindent}{0pt}\setlength{\parskip}{5pt}
-\setlength{\emergencystretch}{3em}
-\setlist[enumerate]{leftmargin=*,itemsep=3pt,topsep=3pt}
-\titleformat{\section}{\Large\bfseries\color{ink}}{\thesection}{.55em}{}
-\titleformat{\subsection}{\large\bfseries\color{sea}}{}{0pt}{}
-\titlespacing*{\section}{0pt}{2pt}{5pt}\titlespacing*{\subsection}{0pt}{8pt}{2pt}
-\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
-\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
-\renewcommand{\arraystretch}{1.16}
-\lstset{basicstyle=\ttfamily\small,upquote=true,backgroundcolor=\color{pale},frame=none,columns=fullflexible,
- keepspaces=true,showstringspaces=false,breaklines=true,xleftmargin=4pt,aboveskip=4pt,belowskip=4pt}
-\begin{document}\color{ink}
-{\Huge\bfseries CryoForge User Manual}\par
-{\large Running the 9W9H Kinesin-2--KAP3 repair from input to final model}\par
-This is the \textbf{existing-model, single-case} rescue-v1 example. Use a Linux x86-64 Slurm site with shared storage. It runs on CPUs; it does not require a ModelAngelo rebuild, a GPU, an LLM API key, archived repair results, or access to the developers' filesystem. The optional workstation web form is not the compute backend.
+\usepackage{lmodern,textcomp,graphicx}
+\usepackage{titlesec,listings,microtype,accsupp}
+\usepackage[hidelinks,bookmarksnumbered]{hyperref}
+\hypersetup{pdftitle={CryoForge User Manual},pdfsubject={Local repair of the 9W9H kinesin-2--KAP3 complex}}
+\renewcommand{\baselinestretch}{2}
+\renewcommand{\thesection}{S\arabic{section}}
+\titleformat*{\section}{\large\bfseries}
+\titleformat*{\subsection}{\normalsize\bfseries}
+\setcounter{tocdepth}{2}
+\pagestyle{plain}
+\raggedbottom
+\setlength{\emergencystretch}{1.2em}
+\newcommand{\linenumberonly}[1]{\BeginAccSupp{method=escape,ActualText={}}\scriptsize#1\EndAccSupp{}}
+\lstset{basicstyle=\small\ttfamily,columns=fullflexible,keepspaces=true,
+  upquote=true,frame=single,numbers=left,numberstyle=\linenumberonly,
+  xleftmargin=1.6em,xrightmargin=.4em,numbersep=8pt,framesep=4pt,
+  breaklines=true,showstringspaces=false,aboveskip=10pt,belowskip=8pt}
+\newcommand{\tool}[1]{\par\noindent\textbf{#1.}\enspace}
+\newcommand{\askcodex}[1]{\par\noindent\textbf{In Codex:}\enspace\textit{#1}\par}
+\title{CryoForge: A Self-Correcting Agent for Cryo-EM Model Building That Learns When to Act and When to Stop}
+\author{User Manual}
+\date{}
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
 
-\section{Get the software and make a new environment}
+\section{Overview}
+CryoForge checks an atomic model against a cryo-EM map and proposes repairs to chain
+breaks and gaps, backbone abnormalities and side-chain defects. Independent quality
+control (QC) determines which edits to retain, reverse or flag for expert review.
 
-Authenticate to this private repository with your own GitHub account. Run the following from a Linux shell on the shared filesystem. Use simple absolute paths without spaces for site installations, inputs and runs.
+This example starts with a ModelAngelo model of kinesin-2--KAP3 (PDB 9W9H,
+EMD-65777) and ends with the QC report, final coordinates and interface inspection.
 
+\section{Installation}
+\subsection{System requirements}
+Use x86-64 Linux or Ubuntu under Windows Subsystem for Linux 2 (WSL2), with
+32 available logical CPUs and Python 3.10 or 3.12. The reference system uses
+128~GiB of memory. The standard example needs no GPU or cluster.
+On Ubuntu 24.04, install the prerequisites if needed:
 \begin{lstlisting}
-git clone --branch private-sync/9w9h-workstation-20261128 https://github.com/WeiFeng0726/CryoForge.git
-cd CryoForge
-git rev-parse HEAD
-export REPO="$(pwd -P)" DEP="$PWD/deployment/rescue-v1"
-export WORK="$HOME/cryoforge-9w9h"
-mkdir "$WORK"
-python3.10 -m venv "$WORK/venv"
-export PY="$WORK/venv/bin/python"
-export PATH="$WORK/venv/bin:$PATH"
-"$PY" -m pip install --upgrade pip
-"$PY" -m pip install -r "$DEP/requirements-linux.txt"
-"$PY" -m pip install "$REPO"
-"$PY" -I "$REPO/scripts/verify_installed_configs.py"
+sudo apt install python3 python3-venv git unzip coreutils
 \end{lstlisting}
+\subsection{Getting started with Codex (recommended)}
+Download the \href{https://github.com/WeiFeng0726/CryoForge/archive/refs/heads/download/workstation-20261130.zip}{\textbf{workstation ZIP}} under \textbf{Download and install} at
+\href{https://github.com/WeiFeng0726/CryoForge}{\texttt{github.com/WeiFeng0726/CryoForge}}.
+Extract it under your Linux home directory in a path without spaces.
 
-If compute nodes cannot access PyPI, download the wheels \textbf{on a compatible Linux/Python platform} with \texttt{pip download --only-binary=:all: -r requirements-linux.txt setuptools wheel packaging -d WHEELHOUSE}. Install with \texttt{--no-index --find-links WHEELHOUSE} for both pip install commands. Build dependencies also need to be in the wheelhouse. A Windows or macOS wheelhouse is not interchangeable. The pinned Python packages include PyTorch; its binary download may be large even for a CPU job.
+Open the folder containing \path{pyproject.toml} and \path{.agents} in Codex
+with access to the Linux shell. The project includes the CryoForge skill.
+Enter the following request in the Codex chat, not in Bash:
 
-\clearpage
-\section{Install external tools once per site}
+\askcodex{\texttt{\$cryoforge-repair-agent} Set up CryoForge locally for 9W9H. Check the native tools, list anything missing and stop before repair.}
 
-Follow \path{deployment/rescue-v1/site-setup/README.md} in this checkout for the exact native source revisions and build commands. In particular, apply the supplied MapQ report-writer patch to the pinned upstream revision and verify its checksum before installing it in Chimera. The guide also identifies the Bsoft version and the three Xmipp source revisions used by the reference backend.
+Resolve any missing tools as described in S2.4. If the skill does not appear,
+check the project folder and restart Codex. The numbered Bash commands are an
+alternative for users working without Codex. Do not repeat completed steps.
+\newpage
 
-The repository provides the CryoForge drivers, support source archive and registries, three trained checkpoints, case input checks, stage scripts, collector and QC viewer. \textbf{It does not redistribute the following vendor tools or grant their licenses.} Install as an authorized user under the vendor terms; a site installation shared read-only by users is sufficient.
-
-\par\noindent\textbf{\texttt{python}}. Absolute path to the scientific virtual environment's \textbf{bin/python}, not the environment directory.
-\par\noindent\textbf{\texttt{phenix}}. Obtain \href{https://phenix-online.org/download/}{Phenix}; install the Linux distribution (reference: 2.0-5936). Use its installation root with \texttt{phenix\_env.sh} and its geometry libraries, not a directory containing copied executable links. Requires \texttt{phenix.validation\_cryoem}, \texttt{ramalyze}, \texttt{rotalyze}, \texttt{cbetadev} and \texttt{clashscore} under their \texttt{phenix.} names.
-\par\noindent\textbf{\texttt{chimera}, \texttt{mapq\_cmd}}. Install \textbf{UCSF Chimera classic} (reference: 1.19), then install \href{https://github.com/gregdp/mapq}{MapQ} into Chimera's \texttt{share/mapq} per its manual. Provide the Chimera root and the separate full path to the MapQ command-line frontend \texttt{mapq/mapq\_cmd.py}. ChimeraX alone does not provide this backend.
-\par\noindent\textbf{\texttt{ccpem}}. Install the \href{https://www.ccpem.ac.uk/software/downloads/}{CCP-EM v1 suite} (reference: 1.6.0) including \texttt{bin/coot-mini-rsr} and its Coot monomer dictionaries. The newer Doppio application alone is not the required executable.
-\par\noindent\textbf{\texttt{bsoft}}. Install \href{https://bsoft.ws/}{Bsoft} for Linux; \texttt{bin/blocres} must be executable.
-\par\noindent\textbf{\texttt{scipion}, \texttt{xmipp\_build}}. Install a \href{https://scipion-em.github.io/docs/}{Scipion} environment and the \href{https://github.com/I2PC/scipion-em-xmipp}{Xmipp plugin}. For the historical FSC-Q wrapper, keep the \textbf{Xmipp CMake build tree}, not just the plugin UI or a bin-only installation. The reference CPU build uses Release, CUDA/MPI/MATLAB off, linkage to Scipion on, and the Scipion prefix as CMake prefix. Required binaries under \texttt{src/xmipp/applications/programs/}: \texttt{xmipp\_volume\_from\_pdb}, \texttt{xmipp\_volume\_align}, \texttt{xmipp\_image\_convert}, \texttt{xmipp\_image\_operate}, \texttt{xmipp\_transform\_threshold}, \texttt{xmipp\_transform\_morphology}, \texttt{xmipp\_pdb\_label\_from\_volume}. Keep matching libraries under \texttt{src/xmipp} and \texttt{src/xmippCore}.
-\par\noindent\textbf{Scheduler}. An existing \href{https://slurm.schedmd.com/quickstart.html}{Slurm} CPU partition with \texttt{sbatch}, \texttt{scontrol}, \texttt{squeue}, \texttt{sacct}, Bash and GNU coreutils. The full launcher requests one node, 32 CPUs and 128 GiB. The 12-hour request is a scheduler limit, not an expected runtime. The partition must allow it or the operator must specify an appropriate limit.
-
-Copy the site profile and replace \textbf{all eight paths} with installed paths visible to compute nodes. The site profile contains no passwords or tokens.
-
+\subsection{Installing the Python environment}
+For manual setup, start Bash in the extracted folder. Use a fresh working
+directory and keep the same shell open for the rest of the example.
 \begin{lstlisting}
-cp "$DEP/site.example.json" "$WORK/site.json"
-"$PY" -I "$DEP/deploy_9w9h.py" doctor "$WORK/site.json"
-\end{lstlisting}
-
-The doctor checks required programs and imports. Only a completed repair exercises the native toolchains together. Other versions, schedulers or operating systems are not qualified by this example.
-
-\clearpage
-\section{Prepare the experimental inputs}
-
-\begin{lstlisting}
+export REPO="$(pwd -P)"
+export DEP="$REPO/deployment/rescue-v1"
 export EX="$REPO/examples/9W9H"
-mkdir "$WORK/maps"
-cp "$EX/inputs/initial.pdb" "$EX/inputs/runtime_chain_sequences.fasta" "$WORK/maps/"
+export WORK="$HOME/cryoforge-9w9h"
+mkdir -p "$WORK"
+bash "$DEP/install-local.sh" /usr/bin/python3 "$WORK/venv"
+export PY="$WORK/venv/bin/python"
+cp -n "$DEP/site.example.json" "$WORK/site.json"
+\end{lstlisting}
+
+\subsection{Configuring separately installed tools}
+Install the following programs separately or use an existing installation.
+The \href{https://github.com/WeiFeng0726/CryoForge/blob/download/workstation-20261130/deployment/rescue-v1/site-setup/README.md}{\textbf{native tool installation guide}}
+(\path{site-setup/README.md} under \path{deployment/rescue-v1}) provides the MapQ
+patch and Xmipp build instructions. Edit all eight entries in
+\path{$WORK/site.json}. Use absolute Linux paths, not shell variables.
+
+\tool{Python}Set \texttt{python} to the executable printed by the installer,
+ending in \path{venv/bin/python}.
+
+\tool{Phenix}Set \texttt{phenix} to the installation root (reference version 2.0-5936).
+It must contain \path{phenix_env.sh} and \mbox{\path{bin/phenix.validation_cryoem}}.
+
+\tool{UCSF Chimera and MapQ}Set \texttt{chimera} to the Chimera classic 1.19
+directory with patched MapQ installed. Set \texttt{mapq\_cmd} to the full path
+of \path{mapq/mapq_cmd.py}. ChimeraX is a viewer for this example, not a substitute.
+
+\tool{CCP-EM and Bsoft}Set \texttt{ccpem} to the CCP-EM 1.6.0 directory containing
+\path{bin/coot-mini-rsr} and \texttt{bsoft} to the Bsoft 2.1.0 directory containing
+\path{bin/blocres}.
+
+\tool{Scipion and Xmipp}Set \texttt{scipion} to the Scipion Python environment
+containing \path{bin/python} and \texttt{xmipp\_build} to the Xmipp CMake build directory.
+\newpage
+
+\subsection{Checking the installation}
+Run the following command after saving the configuration file:
+\begin{lstlisting}
+"$PY" "$DEP/deploy_9w9h.py" doctor "$WORK/site.json"
+\end{lstlisting}
+Look for \textit{Verified native entry points and scientific Python imports.}
+Correct any missing paths and repeat the check. This command does not run a repair.
+
+\section{Worked example: repairing the 9W9H model}
+\subsection{Preparing the input files}
+For the 2.83~\AA{} kinesin-2--KAP3 map, ask Codex to prepare the inputs and
+run the standard example once the installation check passes:
+
+\askcodex{\texttt{\$cryoforge-repair-agent} Run the standard 9W9H example locally. Verify the inputs, show progress and give me this run's QC report, final.cif and ZIP.}
+
+\noindent If working manually, keep the original files in \path{examples/9W9H/inputs}
+and prepare working copies as follows:
+\begin{lstlisting}
+mkdir -p "$WORK/maps" "$WORK/priors"
+cp "$EX/inputs/initial.pdb" \
+   "$EX/inputs/runtime_chain_sequences.fasta" "$WORK/maps/"
 "$PY" "$EX/tools/case9w9h.py" inputs "$WORK/maps" --fetch
 "$PY" "$DEP/deploy_9w9h.py" priors "$WORK/priors"
 \end{lstlisting}
 
-The first command with \texttt{--fetch} downloads the full map and both half maps from \href{https://www.ebi.ac.uk/emdb/EMD-65777}{EMD-65777}. The prior downloader retrieves three \textbf{version 6} monomer predictions (P28741, Q61771, P70188) from AlphaFold DB. On an offline compute site, transfer the checked files from an online staging machine; the repair checks their hashes again. Only two chains admit placement under the original rule. Do not use the deposited 9W9H coordinates as a prior. The initializer mmCIF and canonical starting PDB are in the repository. Allow space for uncompressed maps, the Python wheel cache and intermediate QC volumes.
+\tool{Experimental maps}The \verb|--fetch| option retrieves the full map
+(\path{emd_65777.map}) and the two half maps
+(\path{emd_65777_half_map_1.map} and \path{emd_65777_half_map_2.map}) from EMDB.
+The input checker verifies the coordinates, sequences and uncompressed maps
+against the expected checksums.
 
-\clearpage
-\section{Submit one repair}
+\tool{Structural priors}The last command retrieves three monomer models from
+the AlphaFold Protein Structure Database and checks their file versions.
+These are distinct from the deposited 9W9H coordinates, which are not used to
+select or accept repairs.
 
+If verification fails, check the input source and version. This launcher is specific to 9W9H.
+\newpage
+
+\subsection{Running the repair}
+If Codex has started the example, go directly to S3.3. Otherwise, to launch
+the repair in Bash, choose a new run directory and supply the configuration,
+run directory, maps and priors in that order:
 \begin{lstlisting}
-cd "$REPO"
-export RUN="$WORK/run-01"     # must NOT exist; do not mkdir it
-job=$(sbatch --parsable --export=ALL --account=YOUR_ACCOUNT --partition=YOUR_CPU_PARTITION \
-  --output="$WORK/9W9H-%j.log" "$DEP/tutorial.sbatch" \
-  "$WORK/site.json" "$RUN" "$WORK/maps" "$WORK/priors")
-job=${job%%;*}
-printf '%s\n' "$job" > "$WORK/job-id"
-squeue -j "$job"
-sacct -j "$job" --format=JobID,State,Elapsed,ExitCode
+export RUN="$WORK/run-01"
+"$PY" "$DEP/local_9w9h.py" "$WORK/site.json" \
+    "$RUN" "$WORK/maps" "$WORK/priors"
+\end{lstlisting}
+Keep the terminal open until the command finishes. Opening the browser
+preview alone does not start a repair.
+
+\subsection{Following the run}
+Record the \textbf{Local run ID} beginning with \texttt{local-}. Codex can
+report progress against this ID. Alternatively, list the five groups of
+execution records from a second terminal, using your actual run directory:
+\begin{lstlisting}
+ls "$HOME/cryoforge-9w9h/run-01/case_status/9W9H/"
 \end{lstlisting}
 
-Add your site QoS option if required. The installer checks the Slurm allocation, newly supplied volumes and initializer. It then writes fresh manifests and hashes and calls the five groups: initial QC, Stage 1, connectivity rescue, Stages 2/3, and final rescue/QC. Follow the job log and \texttt{\$RUN/case\_status/9W9H/*.json}. The deposited reference is fetched \textbf{only after final composition}, for a separate retrospective audit; outbound access to RCSB is needed at that point. If a stage is held, keep the run directory and inspect the first failed phase. Do not reset budgets or promote intermediate coordinates.
+\tool{Initial validation}The \texttt{initial\_qc} record covers the checks on
+the starting model before any proposed changes.
 
-\clearpage
-\section{Verify, download and open final QC}
+\tool{Chain connectivity}The \texttt{stage1} and \texttt{connectivity\_rescue}
+records cover the first repair pass and follow-up attempts at unresolved breaks.
 
+\tool{Backbone and side chains}The \texttt{stage23} record covers local backbone
+correction and side-chain refinement.
+
+\tool{Final validation}The \texttt{rescue\_final} group includes the final QC
+checks. A separate retrospective comparison may require access to the RCSB PDB
+after model assembly.
+
+If the run stops, inspect the terminal output and the first failed phase in the
+JSON records. Preserve the directory for diagnosis. After correcting the problem,
+use a new name such as \path{run-02} for another attempt. Do not use intermediate
+coordinates as the final model.
+\newpage
+
+\subsection{Reviewing the QC report}
+After final validation, the launcher verifies the archive and extracts it
+to the \path{result} directory. In a browser, open \path{$RUN/result/QC.html}.
+Under WSL2, the following command opens the folder in Windows Explorer:
 \begin{lstlisting}
-"$PY" "$EX/tools/case9w9h.py" result "$RUN"
-ls -lh "$RUN/9W9H-postQC.zip"
+explorer.exe "$(wslpath -w "$RUN/result")"
 \end{lstlisting}
+On the page titled \textbf{9W9H | Final model and QC}, match the local run ID
+to the identifier printed at launch. Check the following sections:
 
-On your computer, from a checkout of the same revision:
+\tool{Final validation}The Q-score describes how well atoms are resolved in
+the map. The clashscore reports severe atomic overlaps per 1,000 atoms.
 
+\tool{Execution}Check that all five groups are listed for the same run.
+Completion of the workflow does not imply that every proposed change was accepted.
+
+\tool{Evidence files}Open the residue-level Q-score table and the geometry
+reports to locate sites for inspection. The page also links to the Phenix
+validation log and a summary of local support from the half maps.
+
+\subsection{Downloading the final model}
+Select \textbf{Download final coordinates (mmCIF)} to save \path{final.cif}.
+Find it at \mbox{\path{$RUN/result/final.cif}}. Compare the output below
+with \textbf{Final model SHA-256} on the report:
 \begin{lstlisting}
-scp YOUR_LOGIN@YOUR_CLUSTER:/absolute/run-01/9W9H-postQC.zip .
-python deployment/rescue-v1/view_qc.py 9W9H-postQC.zip 9W9H-result --job YOUR_NUMERIC_JOB_ID
+sha256sum "$RUN/result/final.cif"
 \end{lstlisting}
+Keep \path{$RUN/9W9H-postQC.zip} and the entire \path{result} folder.
+If the identifiers or hashes differ, stop and check the run records.
 
-Open \texttt{9W9H-result/QC.html} in a browser. The report links the final mmCIF, per-residue Q-scores, geometry files, half-map support and Phenix output. Compare the displayed job ID to your scheduler receipt. The viewer fails on a wrong job ID, changed archive member or incomplete stage. A completed run does not mean every candidate edit was accepted.
+\tool{Full agent-assisted repair}The launcher ends at the standard checkpoint.
+To continue, use the same Codex session and keep the checkpoint intact.
 
-\clearpage
-\section{Inspect the KIF3B--KAP3 interface}
-Open \path{inputs/initial.pdb}, the newly downloaded \path{9W9H-result/final.cif}, and the original full map in ChimeraX or Coot. Use the same map contour, viewing direction and scale for both models. First ask whether the peptide connection is plausible; then check whether the edited backbone and neighboring atoms follow the density.
+\askcodex{\texttt{\$cryoforge-repair-agent} Continue from this verified checkpoint. Review residual gaps and geometry, assess the whole model, repeat QC and compare the selected final model with the original input.}
+\newpage
 
-\begin{tabularx}{\linewidth}{@{}L{46mm}YY@{}}
-\toprule & \textbf{Carbonyl C} & \textbf{Amide N}\\ \midrule
-Manuscript numbering & KIF3B Gly634 & KIF3B Tyr635\\
-Runtime coordinates & Chain B, Gly160, C & Chain B, Tyr161, N\\
-\bottomrule\end{tabularx}
+\subsection{Inspecting the KIF3B--KAP3 interface}
+Open a new ChimeraX session. Load \path{$WORK/maps/initial.pdb} first,
+\path{$RUN/result/final.cif} second and \path{$WORK/maps/emd_65777.map} last.
+Keep both models in the coordinate frame of the experimental map. Use the
+same contour level, orientation and magnification for both views.
 
-\subsection{Measure the same linkage in each model}
-In a new ChimeraX session, open the initial coordinates first and final coordinates second. With those models numbered \texttt{\#1} and \texttt{\#2}, run:
+At the KIF3B--KAP3 interface, locate the peptide linkage between Gly634 and
+Tyr635 in the manuscript numbering. In the supplied starting model, these
+residues are Gly160 and Tyr161 of chain B. Check the identifiers in your output
+before making the comparison.
+
+\begin{center}
+\makebox[.44\linewidth]{\textbf{Initial model}}\makebox[.44\linewidth]{\textbf{Post-QC model}}\\[-2pt]
+\includegraphics[width=.88\linewidth]{figures/kif3b_linkage.png}
+\end{center}
+\noindent\textbf{Example from Fig.~6A.} The initial segment (orange) and the
+repaired segment (teal) are shown in the experimental density. These views
+illustrate the manuscript example, not the output of your new run.
+
+\tool{Measure the peptide linkage}With the initial and final models numbered
+\texttt{\#1} and \texttt{\#2}, enter these commands in ChimeraX:
 \begin{lstlisting}
 distance #1/B:160@C #1/B:161@N
 distance #2/B:160@C #2/B:161@N
 \end{lstlisting}
-Each command measures two atoms \emph{within} a model. In Coot, use the distance tool to pick those same atoms. Do not measure a C$\alpha$--C$\alpha$ distance or the displacement between models.
+Each command measures the Gly160 carbonyl C to Tyr161 amide N distance within
+one model. In Coot, select the same atoms with the distance tool.
 
-\begin{center}
-\makebox[.44\linewidth]{\textbf{Initial}}\makebox[.44\linewidth]{\textbf{Post-QC}}\\
-\includegraphics[width=.90\linewidth]{figures/kif3b_linkage.png}
-\end{center}
-{\small\textbf{Manuscript Fig.~6B, local views.} Orange and teal show the initial and post-QC target segments in the same density. The illustration is from the paper, not a rendering of your new job.}
-
-\textbf{Manuscript comparison.} The archived models gave C--N distances of 2.93 and 1.33~\AA{}, respectively. Backbone RMSD to the deposited structure decreased from 1.63 to 0.83~\AA{} in a separate post hoc analysis. Use these values for comparison, not as acceptance thresholds. If your result differs, retain it and check input hashes, backend versions, QC decisions and residue numbering. Neither distance demonstrates a change in binding affinity.
+\tool{Check the density}Alternate between the two models. Examine the peptide
+linkage and the neighboring backbone against the map. If a region remains
+ambiguous, use the local QC records and both half maps to guide further review.
 \end{document}

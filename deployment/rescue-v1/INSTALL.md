@@ -7,7 +7,7 @@ This is the **existing-model, single-case** rescue-v1 example. Use a Linux x86-6
 
 ## 1. Get the software and make a new environment
 
-Authenticate to this private repository with your own GitHub account. Run the following from a Linux shell on the shared filesystem. Use simple absolute paths without spaces for site installations, inputs and runs.
+Run the following from a Linux shell on the shared filesystem. Use simple absolute paths without spaces for site installations, inputs and runs.
 
 ```bash
 git clone --branch private-sync/9w9h-workstation-20261128 https://github.com/WeiFeng0726/CryoForge.git

@@ -2,8 +2,7 @@
 
 ## 1. Download and unpack
 
-Sign in with a GitHub account that has access to the private CryoForge
-repository. [Download the workstation installation ZIP](https://github.com/WeiFeng0726/CryoForge/archive/refs/heads/download/workstation-20261130.zip).
+[Download the workstation installation ZIP](https://github.com/WeiFeng0726/CryoForge/archive/refs/heads/download/workstation-20261130.zip).
 This is a source installer: it includes the CryoForge installer, policies,
 trained checkpoints, 9W9H starting coordinates and sequence, and result
 verification tools. The installer does not bundle licensed vendor binaries or
@@ -27,6 +26,13 @@ reference allocation. Allow space for uncompressed maps, vendor tool trees,
 and intermediate QC volumes. No GPU, LLM key or Slurm is needed for the local
 entry point. Do not use this entry point on a cluster login node.
 
+**Recommended: ask Codex to run the commands.** Open the extracted project
+in Codex with the Linux shell available. Follow the [three example requests](../../README.md#start-with-codex-recommended)
+or the [illustrated manual](../../examples/9W9H/CryoForge_User_Manual.pdf).
+Use the bundled `$cryoforge-repair-agent` skill in the project. Do not paste
+Codex requests into Bash. The commands below are the manual alternative;
+do not repeat a step that Codex has already completed.
+
 ## 2. Install the CryoForge environment
 
 ```bash
@@ -39,7 +45,9 @@ bash "$DEP/install-local.sh" /usr/bin/python3 "$WORK/venv"
 export PY="$WORK/venv/bin/python"
 ```
 
-Use a new venv path. The installer checks the installed policy files,
+Keep this shell open. In a new shell only repeat the variable assignments,
+not the environment installation or configuration file copy. Use a new
+venv path. The installer checks the installed policy files,
 dependency consistency, scientific imports and CPU PyTorch. A third argument
 can point to an offline wheelhouse containing all dependencies (including the
 matching CPU PyTorch wheel, wheel and setuptools). These checks do not run
@@ -57,7 +65,7 @@ and the Scipion/Xmipp build tree. The optional workstation preview or
 ChimeraX is not a substitute for these tools.
 
 ```bash
-cp "$DEP/site.example.json" "$WORK/site.json"
+cp -n "$DEP/site.example.json" "$WORK/site.json"
 ```
 
 In `site.json`, give each of the eight keys an absolute Linux path without
@@ -101,8 +109,9 @@ you can open the output folder in Windows Explorer with
 
 The QC receipt page is not the interactive expert workbench. See the
 [workstation guide](../../workstation/README.md) for preview and expert report
-export. Optional Codex follow-up is separate from the standard tutorial
-endpoint and does not overwrite it.
+export. For a full agent-assisted repair, continue from this verified
+checkpoint using the [same project skill](../../.agents/skills/cryoforge-repair-agent/SKILL.md).
+The standard launcher does not run that review or overwrite the checkpoint.
 
 **Verification status:** this local launcher is provided for workstation
 testing. Installation and input checks are not evidence of a completed
