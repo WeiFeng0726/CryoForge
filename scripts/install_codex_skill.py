@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 def default_codex_skill_dir() -> Path:
-    return Path.home() / ".codex" / "skills"
+    return Path.home() / ".agents" / "skills"
 
 
 def main() -> int:
@@ -20,7 +20,7 @@ def main() -> int:
         "--codex-skills-dir",
         type=Path,
         default=default_codex_skill_dir(),
-        help="Codex skills directory. Defaults to ~/.codex/skills.",
+        help="Codex skills directory. Defaults to ~/.agents/skills.",
     )
     parser.add_argument(
         "--force",
@@ -30,17 +30,24 @@ def main() -> int:
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parents[1]
-    source = repo_root / "codex_skills" / "cryoforge-repair-agent"
+    source = repo_root / ".agents" / "skills" / "cryoforge-repair-agent"
+    if not args.skill_name or Path(args.skill_name).name != args.skill_name or args.skill_name in {".", ".."}:
+        parser.error("--skill-name must be a single directory name")
     target = args.codex_skills_dir / args.skill_name
 
     if not source.exists():
         raise SystemExit(f"Missing source skill directory: {source}")
+    if target.is_symlink() or target.resolve() == source.resolve():
+        parser.error("Choose a separate, non-symlink installation directory")
     if target.exists():
         if not args.force:
             raise SystemExit(
                 f"Target already exists: {target}\n"
                 "Re-run with --force to overwrite."
             )
+        manifest = target / "SKILL.md"
+        if not manifest.is_file() or "name: cryoforge-repair-agent" not in manifest.read_text(encoding="utf-8").splitlines():
+            parser.error("Refusing to replace a directory that is not the CryoForge skill")
         shutil.rmtree(target)
 
     target.parent.mkdir(parents=True, exist_ok=True)

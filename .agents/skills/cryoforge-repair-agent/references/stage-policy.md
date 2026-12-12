@@ -1,30 +1,4 @@
----
-name: cryoforge-repair-agent
-description: "Use this skill when supervising, auditing, or reporting CryoForge staged repair runs for cryo-EM initial atomic models. The skill defines stage routing, repairability gating, action legality, QC/rollback rules, expert-review reporting, and the separation between runtime evidence and post hoc benchmark audit."
----
-
-# CryoForge Repair Agent
-
-## Purpose
-
-Act as a constrained supervisory agent for CryoForge, a staged local-repair
-framework for cryo-EM initial atomic models. The skill is not a free coordinate
-editor. It reads structured evidence, applies stage-aware repair logic, invokes
-legal CryoForge actions through the codebase, and produces auditable reports for
-human experts.
-
-Use this skill when the user asks to:
-
-- triage cryo-EM initial models,
-- classify local repair regions,
-- decide whether a region should be repaired, deferred, rolled back, or sent to
-  expert review,
-- evaluate Stage1/Stage2/Stage3 action outcomes,
-- generate expert-facing reports,
-- compare rule-only, GNN-only, and GNN/RL decision layers,
-- explain why a region is data-limited or not action-ready.
-
-## Evidence Hierarchy
+# Evidence Hierarchy
 
 Runtime decisions must use:
 
@@ -166,19 +140,7 @@ Reports should include:
 - final promoted model index,
 - optional ChimeraX sessions and static figures.
 
-## Using The Repository
-
-Prefer repository scripts and modules over ad hoc counting.
-
-Common commands:
-
-```bash
-python scripts/validate_configs.py
-python scripts/build_sample_manifest.py --input examples/manifests/example_entries.tsv --output work/sample_manifest.tsv
-python scripts/run_stage0_triage.py --manifest work/sample_manifest.tsv --output work/stage0_routes.tsv
-python scripts/summarize_action_qc.py --input work/action_qc.tsv --output work/action_qc_summary.json
-python scripts/build_cryoforge_expert_report_prototypes.py
-```
+## Reporting units
 
 When a user asks for a formal result, identify the denominator first:
 
@@ -209,4 +171,3 @@ For every decision preserve:
 - `confidence`
 - `accepted_or_rollback`
 - `expert_review_reason`
-

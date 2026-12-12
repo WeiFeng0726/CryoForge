@@ -2,10 +2,29 @@
 
 ## Download and install
 
-- **Local Linux or Windows with WSL2:** [Download the workstation installation ZIP](https://github.com/WeiFeng0726/CryoForge/archive/refs/heads/download/workstation-20261130.zip), then follow the [local installation and 9W9H guide](https://github.com/WeiFeng0726/CryoForge/blob/download/workstation-20261130/deployment/rescue-v1/LOCAL-INSTALL.md). Sign in with access to this private repository.
-- **Managed Slurm site:** follow the [cluster installation guide](https://github.com/WeiFeng0726/CryoForge/blob/private-sync/9w9h-workstation-20261128/deployment/rescue-v1/INSTALL.md) or the [illustrated cluster manual](https://github.com/WeiFeng0726/CryoForge/blob/private-sync/9w9h-workstation-20261128/examples/9W9H/CryoForge_User_Manual.pdf).
+**[Download the workstation ZIP](https://github.com/WeiFeng0726/CryoForge/archive/refs/heads/download/workstation-20261130.zip)** · [User manual (PDF, 7 pages)](https://github.com/WeiFeng0726/CryoForge/blob/download/workstation-20261130/examples/9W9H/CryoForge_User_Manual.pdf) · [Terminal instructions](https://github.com/WeiFeng0726/CryoForge/blob/download/workstation-20261130/deployment/rescue-v1/LOCAL-INSTALL.md) · [Slurm guide](https://github.com/WeiFeng0726/CryoForge/blob/private-sync/9w9h-workstation-20261128/deployment/rescue-v1/INSTALL.md)
 
-Native tools such as Phenix are installed separately. The workstation preview does not dispatch a scientific repair, and installation smoke tests are not proof that 9W9H ran to a new QC-verified final model.
+For the **9W9H example**, use the workstation ZIP above, not the default branch's source ZIP. Use x86-64 Linux or Ubuntu under WSL2. The local example requires 32 available logical CPUs; the reference configuration uses 128 GiB of memory. [Native tools](https://github.com/WeiFeng0726/CryoForge/blob/download/workstation-20261130/deployment/rescue-v1/site-setup/README.md) are installed separately.
+
+### Using Codex (recommended)
+
+Open the extracted folder containing `pyproject.toml` in Codex with access to the Linux shell. The [CryoForge skill](.agents/skills/cryoforge-repair-agent/SKILL.md) is included. Enter these requests **in Codex, not in Bash**, one at a time. No separate skill installation is needed.
+
+1. **Set up and check the workstation.** Resolve any missing prerequisites before Step 2.
+
+   > `$cryoforge-repair-agent Set up CryoForge locally for 9W9H. Check the native tools, list anything missing and stop before repair.`
+
+2. **Run the standard example.** Match the local run ID in `QC.html` to the launch ID before downloading the coordinates.
+
+   > `$cryoforge-repair-agent Run the standard 9W9H example locally. Verify the inputs, show progress and give me this run's QC report, final.cif and ZIP.`
+
+3. **For a full agent-assisted repair**, continue in the same session. The standard launcher does not perform this review on its own.
+
+   > `$cryoforge-repair-agent Continue from this verified checkpoint. Review residual gaps and geometry, assess the whole model, repeat QC and compare the selected final model with the original input.`
+
+The standard example can also run from Bash without Codex. Choose one route to avoid duplicate runs. The browser preview does not launch a repair. A successful installation check is not a completed repair.
+
+## Overview
 
 **CryoForge is an evidence-gated local repair framework for cryo-EM initial atomic models.**
 
@@ -22,7 +41,7 @@ recommendation is recorded with structured evidence.
 
 Frozen release date: `2026-07-02`
 
-## Overview
+### Staged repair
 
 Cryo-EM initial models often contain residual local defects that are difficult to
 handle with a single global refinement step. These include fragmented backbone
@@ -122,8 +141,8 @@ scripts/
   panels, action-QC summaries, training-table construction, Codex skill
   installation and expert-report generation.
 
-codex_skills/
-  Public Codex skill package for using CryoForge as a supervised repair agent.
+.agents/skills/cryoforge-repair-agent/
+  One project skill for setup, standard repair, follow-up review and reporting.
 
 docs/
   Workflow notes, supplementary methods drafts and static expert-report examples.
@@ -132,9 +151,10 @@ examples/manifests/
   Minimal template manifests for reconstructing local datasets.
 ```
 
-## Installation
+## Developer installation (main branch)
 
-Install the Python package:
+For development and prepared-evidence tests, install the Python package below.
+This is not the workstation installer for the 9W9H tutorial.
 
 ```bash
 git clone https://github.com/WeiFeng0726/CryoForge.git
@@ -143,10 +163,11 @@ python -m pip install -e .
 python scripts/validate_configs.py
 ```
 
-Install the Codex skill:
+For use outside this project only, you can copy the same skill to your
+personal Codex skills directory. Skip this if you use the project skill.
 
 ```bash
-python scripts/install_codex_skill.py --force
+python scripts/install_codex_skill.py
 ```
 
 After restarting or reloading Codex skills, the agent skill can be invoked as:
