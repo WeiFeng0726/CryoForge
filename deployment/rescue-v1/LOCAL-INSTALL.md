@@ -1,120 +1,96 @@
-# Install CryoForge on a workstation and run 9W9H
+# Install CryoForge and run 9W9H locally
 
-## 1. Download and unpack
+[Workstation ZIP](https://github.com/WeiFeng0726/CryoForge/archive/refs/heads/download/workstation-20261130.zip) · [User manual](../../examples/9W9H/CryoForge_User_Manual.pdf) · [Native software](site-setup/README.md) · [Slurm guide](INSTALL.md)
 
-[Download the workstation installation ZIP](https://github.com/WeiFeng0726/CryoForge/archive/refs/heads/download/workstation-20261130.zip).
-This is a source installer: it includes the CryoForge installer, policies,
-trained checkpoints, 9W9H starting coordinates and sequence, and result
-verification tools. The installer does not bundle licensed vendor binaries or
-the maps, and the tutorial does not use cached 9W9H repair results. Do not use
-the default branch's ZIP for this tutorial.
+## 1. Open the workstation package in Codex (recommended)
 
-Use x86-64 Linux or Windows with WSL2 and an x86-64 Ubuntu distribution. Run all
-commands in the Linux shell. For WSL2, put the installation and work files on
-the Linux filesystem (for example under `$HOME`), not under `/mnt/c`.
-Install Bash, GNU coreutils, Git, unzip and Python 3.12 or 3.10 with its venv
-support. On Ubuntu 24.04, for example:
+Use the workstation ZIP, not the default branch's source ZIP. Extract to a
+directory without spaces under your Linux home directory. Open the folder
+containing `cryoforge`, `pyproject.toml` and `.agents` in Codex with access to
+the Linux shell. Follow the [three prompts](../../README.md#start-with-codex-recommended).
+The project skill is included. No additional model API key is needed.
+Choose one route: do not repeat commands already completed by Codex.
+
+**System requirements.** Use x86-64 Linux or Ubuntu in WSL2, not a cluster
+login node. Keep the files on the Linux filesystem, not under `/mnt/c`.
+The tutorial needs 32 available logical CPUs. The reference allocation is
+128 GiB of memory. Allow storage for the full map, two half maps and intermediate
+QC volumes. The standard run does not need a GPU or Slurm.
+
+Use Bash, Python 3.10 or 3.12 with venv support, Git, unzip and GNU coreutils.
+On Ubuntu 24.04, if needed:
 
 ```bash
 sudo apt install python3 python3-venv git unzip coreutils
 ```
 
-Extract the ZIP into an empty parent directory and enter the extracted directory
-that contains `pyproject.toml`. The tutorial retains the published CPU
-configuration: it requires 32 available logical CPUs and has a 128 GiB
-reference allocation. Allow space for uncompressed maps, vendor tool trees,
-and intermediate QC volumes. No GPU, LLM key or Slurm is needed for the local
-entry point. Do not use this entry point on a cluster login node.
+## 2. Install and check
 
-**Recommended: ask Codex to run the commands.** Open the extracted project
-in Codex with the Linux shell available. Follow the [three example requests](../../README.md#start-with-codex-recommended)
-or the [illustrated manual](../../examples/9W9H/CryoForge_User_Manual.pdf).
-Use the bundled `$cryoforge-repair-agent` skill in the project. Do not paste
-Codex requests into Bash. The commands below are the manual alternative;
-do not repeat a step that Codex has already completed.
-
-## 2. Install the CryoForge environment
+The rest of this guide describes what Codex runs. To use Bash instead,
+enter the extracted project directory and **load the command once in each new
+shell**. This does not modify your shell profile.
 
 ```bash
-export REPO="$(pwd -P)"
-export DEP="$REPO/deployment/rescue-v1"
-export EX="$REPO/examples/9W9H"
-export WORK="$HOME/cryoforge-9w9h"
-mkdir -p "$WORK"
-bash "$DEP/install-local.sh" /usr/bin/python3 "$WORK/venv"
-export PY="$WORK/venv/bin/python"
+source ./cryoforge
+cryoforge install
 ```
 
-Keep this shell open. In a new shell only repeat the variable assignments,
-not the environment installation or configuration file copy. Use a new
-venv path. The installer checks the installed policy files,
-dependency consistency, scientific imports and CPU PyTorch. A third argument
-can point to an offline wheelhouse containing all dependencies (including the
-matching CPU PyTorch wheel, wheel and setuptools). These checks do not run
-the repair.
+You can also use `bash ./cryoforge install` directly. The launcher creates
+`~/cryoforge-9w9h/venv` and a local `site.json` when missing. It checks Python
+packages, policy files and native tools. If Python lacks venv support, the
+installer can use `uv` on PATH to seed a new environment online.
 
-If the system Python does not have `ensurepip` and you cannot install its
-venv package, put `uv` on your PATH. The installer can seed the venv with
-`uv` when online.
+**Install native programs separately.** Follow [the setup guide](site-setup/README.md)
+for Phenix, classic UCSF Chimera with patched MapQ, CCP-EM v1 with
+`coot-mini-rsr`, Bsoft, Scipion and the Xmipp build tree. These tools are
+not bundled. The browser preview and ChimeraX cannot replace them.
 
-## 3. Install and check native tools
+Inspect the eight paths in `~/cryoforge-9w9h/site.json`. The initial profile
+uses the new Python executable, looks for programs on PATH, checks for MapQ
+under Chimera, and uses `SCIPION_ENV` and `XMIPP_BUILD` if available. Replace
+any remaining placeholders with absolute Linux paths. The doctor must pass:
+a nonzero exit after Python installation is not a successful setup. Rerun
+`cryoforge install` to recheck; it preserves existing paths and environments.
+Use a new work directory if an earlier environment is incomplete.
 
-Follow the [native tool recipes](site-setup/README.md). Install Phenix,
-UCSF Chimera classic and patched MapQ, CCP-EM v1 with `coot-mini-rsr`, Bsoft,
-and the Scipion/Xmipp build tree. The optional workstation preview or
-ChimeraX is not a substitute for these tools.
+## 3. Run the standard example
 
 ```bash
-cp -n "$DEP/site.example.json" "$WORK/site.json"
+cryoforge run --example 9W9H
 ```
 
-In `site.json`, give each of the eight keys an absolute Linux path without
-spaces, including `python` set to the venv Python under `$WORK`. Validate
-the configuration with:
+The launcher rechecks the workstation before downloading data. It verifies the
+bundled ModelAngelo coordinates and sequences, retrieves missing EMD-65777
+maps and three sequence-specific priors, and runs the standard workflow in
+the foreground. Deposited 9W9H coordinates do not guide edits. The post hoc
+audit may need access to RCSB after coordinate assembly.
+
+Keep the printed `local-` ID. Check `~/cryoforge-9w9h/run-01/case_status/9W9H/`
+for progress. If a phase stops, inspect that phase and preserve existing records.
+The launcher refuses concurrent installs or launches in the same work directory
+and never replaces an existing run.
+
+## 4. Verify the report and download coordinates
 
 ```bash
-"$PY" "$DEP/deploy_9w9h.py" doctor "$WORK/site.json"
+cryoforge report --case 9W9H
 ```
 
-The doctor checks native executable paths and Python imports. It does not
-prove that every native tool can run successfully on a scientific input.
+The command checks the local ID, the five phase groups, native QC records,
+coordinate hashes and archive. It prints paths to `result/QC.html`,
+`result/final.cif` and `9W9H-postQC.zip`. Use `--open` to open the page in a
+desktop browser. Select **Download final coordinates (mmCIF)**. Keep the
+run directory, including its original records. If the entire result folder
+is missing the command can reconstruct it from a verified run. Modified or
+incomplete existing results are never silently replaced.
 
-## 4. Prepare and run 9W9H
+For a separate new attempt select e.g. `--run-name run-02` on **both** run
+and report. They default to `run-01`, never an inferred latest result.
+Use the same `--work /absolute/path` on all three commands to choose a
+different workspace. Use `cryoforge --help` for options.
 
-```bash
-mkdir -p "$WORK/maps" "$WORK/priors"
-cp "$EX/inputs/initial.pdb" "$EX/inputs/runtime_chain_sequences.fasta" "$WORK/maps/"
-"$PY" "$EX/tools/case9w9h.py" inputs "$WORK/maps" --fetch
-"$PY" "$DEP/deploy_9w9h.py" priors "$WORK/priors"
-"$PY" "$DEP/local_9w9h.py" "$WORK/site.json" "$WORK/run-01" "$WORK/maps" "$WORK/priors"
-```
-
-The input tools fetch and verify the official experimental map, both half
-maps and the pinned sequence priors. Intermediate coordinate and QC records
-are written in the new run directory. The deposited model is not used during
-repair; a separate post hoc audit can require access to RCSB after composition.
-
-Keep the printed `local-...` run ID. If a stage stops, inspect
-`run-01/case_status/9W9H` and the first failed phase. Do not delete receipts,
-restart the same run directory or present intermediate coordinates as a final
-model. No Slurm jobs are submitted by the local launcher.
-
-## 5. Open the new result
-
-After five completed phase groups and verified final QC, the launcher produces
-`run-01/9W9H-postQC.zip` and `run-01/result/QC.html`. Open the HTML in a browser
-to check this run's ID and download the newly generated `final.cif`. Under WSL2,
-you can open the output folder in Windows Explorer with
-`explorer.exe "$(wslpath -w "$WORK/run-01/result")"`.
-
-The QC receipt page is not the interactive expert workbench. See the
-[workstation guide](../../workstation/README.md) for preview and expert report
-export. For a full agent-assisted repair, continue from this verified
-checkpoint using the [same project skill](../../.agents/skills/cryoforge-repair-agent/SKILL.md).
-The standard launcher does not run that review or overwrite the checkpoint.
-
-**Verification status:** this local launcher is provided for workstation
-testing. Installation and input checks are not evidence of a completed
-end-to-end 9W9H repair; wait for the run-specific archive and QC before
-claiming completion. For a managed cluster, use the separate
-[Linux/Slurm guide](INSTALL.md).
+The standard QC receipt is not the [interactive workbench](../../workstation/README.md).
+For a full agent-assisted repair, ask [the same skill](../../.agents/skills/cryoforge-repair-agent/SKILL.md)
+to continue from the verified checkpoint. It must keep any further work and
+QC separate. Installation tests or a report from a previous case are not
+evidence of a new completed repair.

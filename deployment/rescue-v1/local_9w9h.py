@@ -10,7 +10,7 @@ import sys
 from deploy_9w9h import EX, deploy, label, site
 
 
-def standalone_environment():
+def check_workstation():
     if sys.platform != "linux" or platform.machine() != "x86_64":
         raise ValueError("The tutorial runtime requires Linux x86-64 (native or WSL2).")
     if any(os.getenv(k) for k in ("SLURM_JOB_ID", "SLURM_JOB_NODELIST")):
@@ -19,6 +19,10 @@ def standalone_environment():
         raise ValueError("The unchanged tutorial requires 32 available logical CPUs.")
     if os.getenv("CF_LOCAL_RUN_ID"):
         raise ValueError("Start a new standalone run from a clean shell.")
+
+
+def standalone_environment():
+    check_workstation()
     for k in ("PYTHONHOME", "PYTHONPATH", "MAP_AGENT_SUITE_ROOT", "MAP_AGENT_CODE_ROOT"):
         os.environ.pop(k, None)
     run_id = "local-" + secrets.token_hex(6)

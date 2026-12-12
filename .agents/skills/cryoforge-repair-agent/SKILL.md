@@ -27,34 +27,37 @@ or report review read-only. Do not start a repair just because setup succeeds.
 
 ## Workstation procedure
 
-1. Check x86-64 Linux (or WSL2), Python 3.10 or 3.12, virtual environment
-   support, CPU availability, memory and disk. The tutorial needs 32 available
-   logical CPUs; 128 GiB is the reference allocation. Run locally in Bash,
-   not on a cluster login node. Keep paths on the Linux filesystem without
-   spaces. Establish REPO, DEP, EX, WORK and PY from the guide each time a
-   fresh shell is started. Do not assume shell exports persist across calls.
-2. For an authorized installation, use a new environment or verify an existing
-   one. Do not overwrite site.json or install licensed tools on the user's behalf
-   without authorization. Read `deployment/rescue-v1/site-setup/README.md`
-   for native prerequisites. Resolve the eight paths against actual installations.
-   Report missing programs by name. Require a successful `doctor` check before
-   launch; this is not scientific validation. Stop here for setup-only requests.
-3. For a new run, check for an active or completed matching run first. Use the
-   supplied initializer and sequence, fetch and verify the full map, both half
-   maps and the three priors as in the guide. Never use deposited coordinates to
-   choose, fit or accept an edit. Use an unused run path for a fresh launch.
-   Record the printed local ID. Report progress from the five stage records in
-   `case_status/9W9H`, not elapsed time. A status request must not restart a job.
-   On failure preserve the directory, identify the first failing phase and
-   state what blocked it. Do not lower QC or reset prior attempt budgets.
-4. On completion verify the archive, the run ID in all five receipts and the
-   final validation record. Use the bundled `view_qc.py` with the original
-   ID and a new extraction directory if rechecking a ZIP. Match the SHA-256
-   of the delivered coordinates to the verified archive and report. Return
-   links to `result/QC.html`, `result/final.cif` and `9W9H-postQC.zip` for
-   this run. Missing or mismatched evidence means unverified. Never serve
-   the manuscript illustration, a cached result or an intermediate model.
-5. The local QC page is a receipt, not the interactive expert workbench. For
-   a full repair, identify this result as the standard checkpoint. Report the
-   actual next step and any unavailable tool or QC input. Preserve the initial
-   coordinates and checkpoint separately from any accepted follow-up result.
+1. Use a local x86-64 Linux or WSL2 Bash shell from the extracted workstation
+   root. Confirm the top-level `cryoforge` file is present. If it is missing,
+   use the current workstation ZIP, not the developer checkout. In each new
+   Bash shell run `source ./cryoforge` once before the commands below, or use
+   `bash ./cryoforge` in place of the command name. This is a shell-local
+   launcher; no provider configuration or second skill is needed.
+2. Check Python 3.10 or 3.12, virtual environment support, free disk, CPU
+   availability and memory. The example requires 32 available logical CPUs;
+   128 GiB is the reference allocation. Use Linux paths without spaces.
+   For authorized setup use `cryoforge install`. Verify all eight paths in
+   `~/cryoforge-9w9h/site.json` against actual installations. Consult
+   `deployment/rescue-v1/site-setup/README.md` and report missing tools.
+   Preserve existing settings. Do not install licensed software without
+   authorization. Repeat the installation check after resolving gaps. Stop
+   here for installation-only requests. An installation check is not QC.
+3. For a requested new standard run, first check for an active or completed
+   matching run. Use `cryoforge run --example 9W9H` once after setup passes.
+   This prepares and verifies the model, sequences, maps and priors, then
+   invokes the local launcher in the foreground. Track the printed local ID
+   and the five records under `~/cryoforge-9w9h/run-01/case_status/9W9H`.
+   Preserve the first failed phase. Never restart for a status request,
+   change QC to resolve a tool error, reset budgets or consult deposited
+   coordinates to guide repair. A separately authorized new attempt needs
+   an unused run name. Keep matching --work and --run-name options for review.
+4. Use `cryoforge report --case 9W9H` to verify the selected run, not merely
+   locate an existing page. On success provide the local ID and links to
+   `result/QC.html`, `result/final.cif` and `9W9H-postQC.zip`. Missing,
+   mismatched or incomplete evidence means blocked. A request just to inspect
+   an existing report is read-only; ask before rebuilding absent files.
+5. The QC page is a receipt, not the interactive expert workbench. The
+   standard result is the checkpoint for a requested full repair. Use
+   [follow-up review](references/follow-up.md) and report agent decisions,
+   tools, budget and any unresolved blockers separately. Preserve the
+   initial model and verified standard result; do not overwrite either.

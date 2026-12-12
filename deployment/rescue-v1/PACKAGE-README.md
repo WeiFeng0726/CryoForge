@@ -27,6 +27,25 @@ The standard launcher does not run the agent follow-up automatically.
 Keep the standard output intact; report any additional accepted changes separately.
 The offline QC page is different from the [interactive workbench](https://github.com/WeiFeng0726/CryoForge/blob/download/workstation-20261130/workstation/README.md).
 
+**See an example result:** open [Expert-report examples](https://github.com/WeiFeng0726/CryoForge#expert-report-examples) and select **9W9H**. Page 6 of the manual shows the archived report at chain B, residues 159–162. Your local `QC.html` records your own run.
+
+## Terminal alternative
+
+**Codex is recommended.** Existing Codex users do not need a separate model API
+key. For manual use, open Bash at the root of the **workstation ZIP** and run
+`source ./cryoforge` once per shell. Run each command separately, in order:
+
+```bash
+cryoforge install
+cryoforge run --example 9W9H
+cryoforge report --case 9W9H
+```
+
+If setup lists missing tools, configure `~/cryoforge-9w9h/site.json` and repeat
+`cryoforge install` before running the example. Use `--open` on the report
+command to open the QC page. Without Codex, another terminal-capable assistant
+can follow the same commands; this is not a built-in model API integration.
+
 ## Requirements
 
 The local 9W9H example uses x86-64 Linux or Ubuntu under WSL2, Python 3.10 or

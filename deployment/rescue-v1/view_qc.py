@@ -8,7 +8,7 @@ import re
 from zipfile import ZipFile
 
 
-def report(archive, dest, expected_job):
+def report(archive, dest, expected_job, *, announce=True):
     with ZipFile(archive) as z:
         names=z.namelist()
         if len(names)!=len(set(names)) or 'SHA256SUMS' not in names:raise ValueError('Invalid package manifest')
@@ -49,8 +49,9 @@ def report(archive, dest, expected_job):
 <h2>Execution</h2><table><tr><th>Stage group</th><th>Phase records</th><th>Started (UTC)</th></tr>{''.join(rows)}</table>
 <h2>Evidence files</h2><ul>{links}</ul></html>'''
     (dest/'QC.html').write_text(html,encoding='utf-8')
-    print('Verified job',expected_job,'model SHA-256',ledger['final.cif'],'Q-score',qv,'clashscore',cs[0])
-    print(dest/'QC.html')
+    if announce:
+        print('Verified job',expected_job,'model SHA-256',ledger['final.cif'],'Q-score',qv,'clashscore',cs[0])
+        print(dest/'QC.html')
 
 
 if __name__=='__main__':

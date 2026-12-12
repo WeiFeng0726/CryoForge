@@ -56,34 +56,32 @@ Enter the following request in the Codex chat, not in Bash:
 
 \askcodex{\texttt{\$cryoforge-repair-agent} Set up CryoForge locally for 9W9H. Check the native tools, list anything missing and stop before repair.}
 
-Resolve any missing tools as described in S2.4. If the skill does not appear,
-check the project folder and restart Codex. The numbered Bash commands are an
-alternative for users working without Codex. Do not repeat completed steps.
+Your existing Codex setup is sufficient. No separate model API key is needed.
+If the skill is missing, check the project folder and restart Codex.
+Use the Bash commands only for steps Codex has not already performed.
+
 \newpage
 
-\subsection{Installing the Python environment}
-For manual setup, start Bash in the extracted folder. Use a fresh working
-directory and keep the same shell open for the rest of the example.
+\subsection{Installing CryoForge}
+Codex can run the installation for you. For manual use, open Bash in the
+extracted workstation folder. Run the first line once per shell.
 \begin{lstlisting}
-export REPO="$(pwd -P)"
-export DEP="$REPO/deployment/rescue-v1"
-export EX="$REPO/examples/9W9H"
-export WORK="$HOME/cryoforge-9w9h"
-mkdir -p "$WORK"
-bash "$DEP/install-local.sh" /usr/bin/python3 "$WORK/venv"
-export PY="$WORK/venv/bin/python"
-cp -n "$DEP/site.example.json" "$WORK/site.json"
+source ./cryoforge
+cryoforge install
 \end{lstlisting}
+The installer creates a Python environment under \path{~/cryoforge-9w9h},
+checks for local tools and writes a new configuration only if none exists.
+If tools are missing, complete S2.4 and repeat the check in S2.5.
+Without Codex, another assistant with terminal access can follow these commands.
 
 \subsection{Configuring separately installed tools}
 Install the following programs separately or use an existing installation.
 The \href{https://github.com/WeiFeng0726/CryoForge/blob/download/workstation-20261130/deployment/rescue-v1/site-setup/README.md}{\textbf{native tool installation guide}}
 (\path{site-setup/README.md} under \path{deployment/rescue-v1}) provides the MapQ
-patch and Xmipp build instructions. Edit all eight entries in
-\path{$WORK/site.json}. Use absolute Linux paths, not shell variables.
+patch and Xmipp build instructions. Review \path{~/cryoforge-9w9h/site.json}
+and replace any example paths with absolute Linux paths.
 
-\tool{Python}Set \texttt{python} to the executable printed by the installer,
-ending in \path{venv/bin/python}.
+\tool{Python}Keep the generated \texttt{python} path ending in \path{venv/bin/python}.
 
 \tool{Phenix}Set \texttt{phenix} to the installation root (reference version 2.0-5936).
 It must contain \path{phenix_env.sh} and \mbox{\path{bin/phenix.validation_cryoem}}.
@@ -101,12 +99,12 @@ containing \path{bin/python} and \texttt{xmipp\_build} to the Xmipp CMake build 
 \newpage
 
 \subsection{Checking the installation}
-Run the following command after saving the configuration file:
+After configuring the tools, ask Codex to repeat the check or run:
 \begin{lstlisting}
-"$PY" "$DEP/deploy_9w9h.py" doctor "$WORK/site.json"
+cryoforge install
 \end{lstlisting}
-Look for \textit{Verified native entry points and scientific Python imports.}
-Correct any missing paths and repeat the check. This command does not run a repair.
+The command preserves your settings. Continue only after it reports
+\textit{Installation checks passed. No repair was started.}
 
 \section{Worked example: repairing the 9W9H model}
 \subsection{Preparing the input files}
@@ -115,23 +113,17 @@ run the standard example once the installation check passes:
 
 \askcodex{\texttt{\$cryoforge-repair-agent} Run the standard 9W9H example locally. Verify the inputs, show progress and give me this run's QC report, final.cif and ZIP.}
 
-\noindent If working manually, keep the original files in \path{examples/9W9H/inputs}
-and prepare working copies as follows:
-\begin{lstlisting}
-mkdir -p "$WORK/maps" "$WORK/priors"
-cp "$EX/inputs/initial.pdb" \
-   "$EX/inputs/runtime_chain_sequences.fasta" "$WORK/maps/"
-"$PY" "$EX/tools/case9w9h.py" inputs "$WORK/maps" --fetch
-"$PY" "$DEP/deploy_9w9h.py" priors "$WORK/priors"
-\end{lstlisting}
+\noindent The run command in S3.2 prepares the inputs automatically.
+It copies \path{initial.pdb} and \path{runtime_chain_sequences.fasta}
+from \path{examples/9W9H/inputs} to \path{~/cryoforge-9w9h/maps}.
 
-\tool{Experimental maps}The \verb|--fetch| option retrieves the full map
+\tool{Experimental maps}The launcher retrieves the full map
 (\path{emd_65777.map}) and the two half maps
 (\path{emd_65777_half_map_1.map} and \path{emd_65777_half_map_2.map}) from EMDB.
 The input checker verifies the coordinates, sequences and uncompressed maps
 against the expected checksums.
 
-\tool{Structural priors}The last command retrieves three monomer models from
+\tool{Structural priors}The launcher retrieves three monomer models from
 the AlphaFold Protein Structure Database and checks their file versions.
 These are distinct from the deposited 9W9H coordinates, which are not used to
 select or accept repairs.
@@ -140,24 +132,19 @@ If verification fails, check the input source and version. This launcher is spec
 \newpage
 
 \subsection{Running the repair}
-If Codex has started the example, go directly to S3.3. Otherwise, to launch
-the repair in Bash, choose a new run directory and supply the configuration,
-run directory, maps and priors in that order:
+If Codex has already launched the example, continue to S3.3. Otherwise, in
+the Bash session from S2.3, run:
 \begin{lstlisting}
-export RUN="$WORK/run-01"
-"$PY" "$DEP/local_9w9h.py" "$WORK/site.json" \
-    "$RUN" "$WORK/maps" "$WORK/priors"
+cryoforge run --example 9W9H
 \end{lstlisting}
-Keep the terminal open until the command finishes. Opening the browser
-preview alone does not start a repair.
+The command checks the installation before downloading inputs, then starts
+a standard repair in \path{~/cryoforge-9w9h/run-01}. Keep the terminal open.
+The launcher refuses to overwrite an existing run.
 
 \subsection{Following the run}
-Record the \textbf{Local run ID} beginning with \texttt{local-}. Codex can
-report progress against this ID. Alternatively, list the five groups of
-execution records from a second terminal, using your actual run directory:
-\begin{lstlisting}
-ls "$HOME/cryoforge-9w9h/run-01/case_status/9W9H/"
-\end{lstlisting}
+Record the \textbf{Local run ID} beginning with \texttt{local-}. Ask Codex
+for progress against this ID or inspect the five groups of records under
+\path{~/cryoforge-9w9h/run-01/case_status/9W9H/}.
 
 \tool{Initial validation}The \texttt{initial\_qc} record covers the checks on
 the starting model before any proposed changes.
@@ -174,49 +161,38 @@ after model assembly.
 
 If the run stops, inspect the terminal output and the first failed phase in the
 JSON records. Preserve the directory for diagnosis. After correcting the problem,
-use a new name such as \path{run-02} for another attempt. Do not use intermediate
-coordinates as the final model.
-\newpage
+append \verb|--run-name run-02| to both the run and report commands for
+the next attempt. Do not use intermediate coordinates as the final model.
 
 \subsection{Reviewing the QC report}
-After final validation, the launcher verifies the archive and extracts it
-to the \path{result} directory. In a browser, open \path{$RUN/result/QC.html}.
-Under WSL2, the following command opens the folder in Windows Explorer:
+After final QC, ask Codex for the verified report or run:
 \begin{lstlisting}
-explorer.exe "$(wslpath -w "$RUN/result")"
+cryoforge report --case 9W9H
 \end{lstlisting}
-On the page titled \textbf{9W9H | Final model and QC}, match the local run ID
-to the identifier printed at launch. Check the following sections:
+Open the verified link or append \verb|--open|. In \path{QC.html}, confirm the run ID and all five execution
+groups. Check Q-score, clashscore and residue-level evidence before using the coordinates.
 
-\tool{Final validation}The Q-score describes how well atoms are resolved in
-the map. The clashscore reports severe atomic overlaps per 1,000 atoms.
+\newpage
+\subsection{Downloading the final model and viewing the example report}
+In your local report, select \textbf{Download final coordinates (mmCIF)}.
+Keep \path{result/final.cif}, the full \path{result} folder and \path{9W9H-postQC.zip}
+under \path{~/cryoforge-9w9h/run-01/}.
 
-\tool{Execution}Check that all five groups are listed for the same run.
-Completion of the workflow does not imply that every proposed change was accepted.
-
-\tool{Evidence files}Open the residue-level Q-score table and the geometry
-reports to locate sites for inspection. The page also links to the Phenix
-validation log and a summary of local support from the half maps.
-
-\subsection{Downloading the final model}
-Select \textbf{Download final coordinates (mmCIF)} to save \path{final.cif}.
-Find it at \mbox{\path{$RUN/result/final.cif}}. Compare the output below
-with \textbf{Final model SHA-256} on the report:
-\begin{lstlisting}
-sha256sum "$RUN/result/final.cif"
-\end{lstlisting}
-Keep \path{$RUN/9W9H-postQC.zip} and the entire \path{result} folder.
-If the identifiers or hashes differ, stop and check the run records.
-
-\tool{Full agent-assisted repair}The launcher ends at the standard checkpoint.
-To continue, use the same Codex session and keep the checkpoint intact.
+\noindent\textbf{Full agent-assisted repair.} Preserve the standard checkpoint and continue in Codex:
 
 \askcodex{\texttt{\$cryoforge-repair-agent} Continue from this verified checkpoint. Review residual gaps and geometry, assess the whole model, repeat QC and compare the selected final model with the original input.}
+\vspace{12pt}
+{\renewcommand{\baselinestretch}{1.15}\small
+\noindent\href{https://github.com/WeiFeng0726/CryoForge#expert-report-examples}{\includegraphics[width=\linewidth]{figures/9w9h_expert_report.png}}\par\smallskip
+\noindent\textbf{9W9H | Archived HTML expert report.} The two views compare the initial and
+post-QC models at chain B, residues 159--162. Click the image, open the expert reports on
+GitHub and select 9W9H. This example is separate from your local \path{QC.html}.\par}
+
 \newpage
 
 \subsection{Inspecting the KIF3B--KAP3 interface}
-Open a new ChimeraX session. Load \path{$WORK/maps/initial.pdb} first,
-\path{$RUN/result/final.cif} second and \path{$WORK/maps/emd_65777.map} last.
+In ChimeraX, open these files under \path{~/cryoforge-9w9h} in order:
+\path{maps/initial.pdb}, \path{run-01/result/final.cif} and \path{maps/emd_65777.map}.
 Keep both models in the coordinate frame of the experimental map. Use the
 same contour level, orientation and magnification for both views.
 

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Source once in Bash, or invoke this file directly for a single command.
+_cryoforge_root="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)" || {
+    return 1 2>/dev/null || exit 1
+}
+cryoforge() {
+    python3 -EsB "$_cryoforge_root/deployment/rescue-v1/cli.py" "$@"
+}
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    cryoforge "$@"
+fi
