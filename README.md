@@ -24,6 +24,25 @@ Open the extracted folder containing `pyproject.toml` in Codex with access to th
 
 The standard example can also run from Bash without Codex. Choose one route to avoid duplicate runs. The browser preview does not launch a repair. A successful installation check is not a completed repair.
 
+**See an example result:** open [Expert-report examples](https://github.com/WeiFeng0726/CryoForge#expert-report-examples) and select **9W9H**. Page 6 of the manual shows the archived report at chain B, residues 159–162. Your local `QC.html` records your own run.
+
+### Terminal alternative
+
+**Codex is recommended.** Existing Codex users do not need a separate model API
+key. For manual use, open Bash at the root of the **workstation ZIP** and run
+`source ./cryoforge` once per shell. Run each command separately, in order:
+
+```bash
+cryoforge install
+cryoforge run --example 9W9H
+cryoforge report --case 9W9H
+```
+
+If setup lists missing tools, configure `~/cryoforge-9w9h/site.json` and repeat
+`cryoforge install` before running the example. Use `--open` on the report
+command to open the QC page. Without Codex, another terminal-capable assistant
+can follow the same commands; this is not a built-in model API integration.
+
 ## Overview
 
 **CryoForge is an evidence-gated local repair framework for cryo-EM initial atomic models.**
