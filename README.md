@@ -1,5 +1,7 @@
 # CryoForge
 
+**[Open the review workspace](https://weifeng0726.github.io/CryoForge/)** · [Five expert reports](https://weifeng0726.github.io/CryoForge/#examples) · [Nine-case blinded reader study](https://weifeng0726.github.io/CryoForge/blind/#cases)
+
 ## Download and install
 
 **[Download the workstation ZIP](https://github.com/WeiFeng0726/CryoForge/archive/refs/heads/download/workstation-20261130.zip)** · [User manual (PDF, 7 pages)](https://github.com/WeiFeng0726/CryoForge/blob/download/workstation-20261130/examples/9W9H/CryoForge_User_Manual.pdf) · [Terminal instructions](https://github.com/WeiFeng0726/CryoForge/blob/download/workstation-20261130/deployment/rescue-v1/LOCAL-INSTALL.md) · [Slurm guide](https://github.com/WeiFeng0726/CryoForge/blob/private-sync/9w9h-workstation-20261128/deployment/rescue-v1/INSTALL.md)
@@ -24,7 +26,7 @@ Open the extracted folder containing `pyproject.toml` in Codex with access to th
 
 The standard example can also run from Bash without Codex. Choose one route to avoid duplicate runs. The browser preview does not launch a repair. A successful installation check is not a completed repair.
 
-**See an example result:** open [Expert-report examples](https://github.com/WeiFeng0726/CryoForge#expert-report-examples) and select **9W9H**. Page 6 of the manual shows the archived report at chain B, residues 159–162. Your local `QC.html` records your own run.
+**See an example result:** open the [9W9H expert report](https://weifeng0726.github.io/CryoForge/report.html#9W9H). Page 6 of the manual shows the archived report at chain B, residues 159–162. Your local `QC.html` records your own run.
 
 ### Terminal alternative
 
@@ -273,10 +275,10 @@ selector-audit/data-limited boundary case.
 
 ## Expert-report examples
 
-- **[View the five expert reports online](https://119.45.128.151/#examples)** to compare initial and post-QC models against the experimental density and inspect repaired and unresolved regions in 9VJ4, 9W9H, 9LL0, 9V3V and 37IB.
-- **[Open the nine-case blinded reader study](https://119.45.128.151/#study)** to compare Models A, B and C across all nine cases, complete one overall assessment covering six dimensions, and export the scores as a CSV.
+- **[View the five expert reports](https://weifeng0726.github.io/CryoForge/#examples)** to compare initial and post-QC models against experimental density and inspect repaired and unresolved regions: [9VJ4](https://weifeng0726.github.io/CryoForge/report.html#9VJ4), [9W9H](https://weifeng0726.github.io/CryoForge/report.html#9W9H), [9LL0](https://weifeng0726.github.io/CryoForge/report.html#9LL0), [9V3V](https://weifeng0726.github.io/CryoForge/report.html#9V3V) and [37IB](https://weifeng0726.github.io/CryoForge/report.html#37IB).
+- **[Open the nine-case blinded reader study](https://weifeng0726.github.io/CryoForge/blind/#cases)** to compare Models A, B and C across all nine cases. Complete [one overall assessment](https://weifeng0726.github.io/CryoForge/blind/#assessment) across six dimensions and export a single CSV.
 
-While this repository is private, sign in with the GitHub account you use to access it. No separate CryoForge account is needed.
+No installation or sign-in is required. Scores stay in your browser and are not submitted automatically.
 
 **Offline option:** [Download the expert review workspace](https://github.com/WeiFeng0726/CryoForge/releases/download/expert-review-workspace-v1/CryoForge-Review-Workspace.zip), extract the ZIP and open `index.html` in Chrome or Edge. [Workspace guide and original-resolution map downloads](docs/reports/README.md).
 
