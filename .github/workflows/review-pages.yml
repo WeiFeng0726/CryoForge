@@ -1,0 +1,61 @@
+name: Publish CryoForge review workspace
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/review-pages.yml
+
+permissions: {}
+
+concurrency:
+  group: review-pages
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps:
+      - name: Verify and extract the public review release
+        env:
+          ARCHIVE_URL: https://github.com/WeiFeng0726/CryoForge/releases/download/expert-review-workspace-v1/CryoForge-Review-Workspace.zip
+          SHA256: ff8c3eda3b770ccf7f7ff25b37c4673fa85be25d88e043801ca7ead1c5f25f04
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 4 --max-time 360 -o workspace.zip "$ARCHIVE_URL"
+          echo "$SHA256  workspace.zip" | sha256sum --check
+          unzip -q workspace.zip -d site
+          test -s site/index.html
+          test -s site/blind/index.html
+          for id in 9VJ4 9W9H 9LL0 9V3V 37IB; do
+            test -s "site/cases/$id-expert.html"
+          done
+          for id in {1..9}; do
+            for asset in model-{A,B,C} metrics-{A,B,C} {full,half1,half2}-0; do
+              test -s "site/blind/assets/case$id/$asset.js"
+            done
+          done
+      - name: Upload only the reviewed static workspace
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+        with:
+          path: site
+
+  deploy:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
